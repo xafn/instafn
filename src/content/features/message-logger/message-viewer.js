@@ -5,7 +5,9 @@
  */
 
 import { createModal } from '../../ui/modal.js';
+import { createLogTable, createLogRow, createLogCell, createLogAction, createLogEmptyRow, formatLogTimestamp as formatTimestamp } from '../../ui/log-table.js';
 import { resolveThreadDisplayName } from './thread-name.js';
+import { resolveMedia } from './media-capture.js';
 
 const ARCHIVE_ICON_PATH =
   '<polyline points="21 8 21 21 3 21 3 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></polyline><rect x="1" y="3" width="22" height="5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></rect><line x1="10" y1="12" x2="14" y2="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></line>';
@@ -166,24 +168,96 @@ function getCurrentUserFbid() {
   }
 }
 
-// Format timestamp into a compact "Jun 9, 2026 · 12:45 AM" form
-function formatTimestamp(timestamp) {
-  if (!timestamp) return 'Unknown';
+// Object URLs handed to <img> elements in the open modal. They pin their blob
+// in memory until revoked, so they're released whenever the modal is rebuilt.
+let liveObjectUrls = [];
 
-  const ts = parseInt(timestamp);
-  if (isNaN(ts)) return 'Invalid';
+function releaseObjectUrls() {
+  for (const url of liveObjectUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      // Already gone — nothing to do.
+    }
+  }
+  liveObjectUrls = [];
+}
 
-  const date = new Date(ts);
-  const datePart = date.toLocaleDateString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const timePart = date.toLocaleTimeString(undefined, {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-  return `${datePart} · ${timePart}`;
+/**
+ * Thumbnail for a logged image. Starts as a placeholder and fills in once the
+ * blob comes back from IndexedDB, so a slow read never blocks the table.
+ *
+ * A missing blob isn't an error worth hiding: it means the photo aged out of
+ * the capture window before it was unsent, and saying so is more useful than an
+ * empty row.
+ */
+function buildMediaThumb(msg) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'margin-top: 8px;';
+
+  const note = document.createElement('span');
+  note.style.cssText = `
+    font-size: var(--system-12-font-size);
+    color: rgb(var(--ig-secondary-text));
+    font-style: italic;
+  `;
+  note.textContent = 'Loading image…';
+  wrap.appendChild(note);
+
+  resolveMedia(msg.id)
+    .then((blob) => {
+      if (!blob) {
+        note.textContent =
+          msg.media?.kind === 'video'
+            ? 'Video thumbnail not saved'
+            : 'Image not saved (evicted before it was deleted)';
+        return;
+      }
+
+      const url = URL.createObjectURL(blob);
+      liveObjectUrls.push(url);
+
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = msg.media?.kind === 'video' ? 'Deleted video thumbnail' : 'Deleted image';
+      img.style.cssText = `
+        max-width: 180px;
+        max-height: 180px;
+        border-radius: 8px;
+        display: block;
+        cursor: zoom-in;
+        border: 1px solid rgba(var(--ig-primary-text), 0.1);
+      `;
+
+      // Click toggles between the row-sized thumbnail and a larger preview.
+      // Kept inline rather than opening the blob in a tab, which the page's CSP
+      // can block.
+      let zoomed = false;
+      img.onclick = () => {
+        zoomed = !zoomed;
+        img.style.maxWidth = zoomed ? '100%' : '180px';
+        img.style.maxHeight = zoomed ? '70vh' : '180px';
+        img.style.cursor = zoomed ? 'zoom-out' : 'zoom-in';
+      };
+
+      wrap.replaceChild(img, note);
+
+      if (msg.media?.kind === 'video') {
+        const label = document.createElement('div');
+        label.style.cssText = `
+          margin-top: 4px;
+          font-size: var(--system-12-font-size);
+          color: rgb(var(--ig-secondary-text));
+        `;
+        label.textContent = 'Video (thumbnail only)';
+        wrap.appendChild(label);
+      }
+    })
+    .catch(() => {
+      note.textContent = 'Image unavailable';
+    });
+
+  return wrap;
 }
 
 // Create the message viewer modal. `unreadSince` is the "last seen" timestamp
@@ -191,6 +265,7 @@ function formatTimestamp(timestamp) {
 async function createMessageViewerModal(unreadSince = 0) {
   // Remove existing modal if present
   if (messageViewerModal) {
+    releaseObjectUrls();
     messageViewerModal.remove();
     messageViewerModal = null;
   }
@@ -204,57 +279,9 @@ async function createMessageViewerModal(unreadSince = 0) {
   modal.classList.add('instafn-modal--wide');
   const content = overlay.querySelector('.instafn-content');
   
-  // Table container
-  const tableContainer = document.createElement('div');
-  tableContainer.style.cssText = `
-    flex: 1;
-    overflow-y: auto;
-    padding: 0;
-  `;
-  
-  // Table
-  const table = document.createElement('table');
-  table.style.cssText = `
-    width: 100%;
-    border-collapse: collapse;
-    font-family: var(--font-family-system);
-    table-layout: auto;
-  `;
-
-  // Table header
-  const thead = document.createElement('thead');
-  thead.style.cssText = `
-    position: sticky;
-    top: 0;
-    background: rgb(var(--ig-elevated-background));
-    z-index: 10;
-  `;
-
-  const headerRow = document.createElement('tr');
-  headerRow.style.cssText = `
-    border-bottom: 1px solid rgba(var(--ig-primary-text), 0.08);
-  `;
   const headers = ['Message', 'By', 'Thread', 'Timestamp', ''];
-  headers.forEach((headerText, index) => {
-    const th = document.createElement('th');
-    th.textContent = headerText;
-    th.style.cssText = `
-      padding: 10px 16px;
-      text-align: ${index === headers.length - 1 ? 'center' : 'left'};
-      vertical-align: middle;
-      font-weight: var(--font-weight-system-semibold);
-      font-size: var(--system-12-font-size);
-      color: rgb(var(--ig-secondary-text));
-      white-space: nowrap;
-      font-family: var(--font-family-system);
-    `;
-    headerRow.appendChild(th);
-  });
-  thead.appendChild(headerRow);
-  
-  // Table body
-  const tbody = document.createElement('tbody');
-  
+  const { container: tableContainer, tbody } = createLogTable(headers);
+
   // Get all deleted messages
   const deletedMessages = getDeletedMessages();
   // Get thread name map and sender username map from storage
@@ -273,50 +300,21 @@ async function createMessageViewerModal(unreadSince = 0) {
     });
   
   if (messageArray.length === 0) {
-    const emptyRow = document.createElement('tr');
-    const emptyCell = document.createElement('td');
-    emptyCell.colSpan = headers.length;
-    emptyCell.textContent = 'No deleted messages yet';
-    emptyCell.style.cssText = `
-      padding: 40px;
-      text-align: center;
-      color: rgb(var(--ig-secondary-text));
-      font-size: var(--system-14-font-size);
-      font-family: var(--font-family-system);
-    `;
-    emptyRow.appendChild(emptyCell);
-    tbody.appendChild(emptyRow);
+    tbody.appendChild(createLogEmptyRow(headers.length, 'No deleted messages yet'));
   } else {
     messageArray.forEach((msg, index) => {
-      const row = document.createElement('tr');
-      row.style.cssText = `
-        border-bottom: 1px solid rgba(var(--ig-primary-text), 0.06);
-        transition: background 0.15s;
-      `;
-      row.onmouseover = () => {
-        row.style.background = 'rgb(var(--ig-highlight-background))';
-      };
-      row.onmouseout = () => {
-        row.style.background = 'transparent';
-      };
+      const row = createLogRow();
 
       // Message cell
-      const messageCell = document.createElement('td');
+      const messageCell = createLogCell();
       const hasText = Boolean(msg.text);
       const messageText = msg.text || 'No text';
-      messageCell.style.cssText = `
-        padding: 11px 16px;
-        font-size: var(--system-13-font-size);
-        line-height: 1.4;
-        color: ${hasText ? 'rgb(var(--ig-primary-text))' : 'rgb(var(--ig-secondary-text))'};
-        font-style: ${hasText ? 'normal' : 'italic'};
-        word-break: break-word;
-        vertical-align: top;
-        font-family: var(--font-family-system);
-        font-weight: var(--font-weight-system-medium);
-        min-width: 200px;
-        max-width: none;
-      `;
+      messageCell.style.color = hasText ? 'rgb(var(--ig-primary-text))' : 'rgb(var(--ig-secondary-text))';
+      messageCell.style.fontStyle = hasText ? 'normal' : 'italic';
+      messageCell.style.wordBreak = 'break-word';
+      messageCell.style.fontWeight = 'var(--font-weight-system-medium)';
+      messageCell.style.minWidth = '200px';
+      messageCell.style.maxWidth = 'none';
 
       // Lay out an optional unread dot to the left of the text.
       const messageWrap = document.createElement('div');
@@ -346,10 +344,13 @@ async function createMessageViewerModal(unreadSince = 0) {
       }
       messageWrap.appendChild(textSpan);
       messageCell.appendChild(messageWrap);
+      if (msg.media) {
+        messageCell.appendChild(buildMediaThumb(msg));
+      }
       row.appendChild(messageCell);
       
       // By cell - look up username from originalSender
-      const byCell = document.createElement('td');
+      const byCell = createLogCell({ nowrap: true, minWidth: '120px' });
       const senderFbid = String(msg.originalSender || '');
       let deletedByDisplay = 'Unknown';
       
@@ -370,23 +371,13 @@ async function createMessageViewerModal(unreadSince = 0) {
       }
       
       byCell.textContent = deletedByDisplay;
-      byCell.style.cssText = `
-        padding: 11px 16px;
-        font-size: var(--system-13-font-size);
-        line-height: 1.4;
-        color: rgb(var(--ig-primary-text));
-        font-family: var(--font-family-system);
-        vertical-align: top;
-        white-space: nowrap;
-        min-width: 120px;
-      `;
       row.appendChild(byCell);
       
       // Thread cell - resolve the display name fresh from storage every time, so
       // names that were captured after the message was deleted are picked up. We
       // intentionally ignore msg.threadName: older logs may carry a name from the
       // buggy DOM-scraping era, and the resolver below is authoritative.
-      const threadCell = document.createElement('td');
+      const threadCell = createLogCell({ minWidth: '150px' });
       const displayThreadName = resolveThreadDisplayName({
         threadId: msg.threadFbid || msg.threadId || msg.thread,
         senderFbid: msg.originalSender,
@@ -398,15 +389,6 @@ async function createMessageViewerModal(unreadSince = 0) {
       });
 
       threadCell.textContent = displayThreadName;
-      threadCell.style.cssText = `
-        padding: 11px 16px;
-        font-size: var(--system-13-font-size);
-        line-height: 1.4;
-        color: rgb(var(--ig-primary-text));
-        font-family: var(--font-family-system);
-        vertical-align: top;
-        min-width: 150px;
-      `;
       if (displayThreadName.length > 40) {
         threadCell.textContent = displayThreadName.substring(0, 40) + '...';
         threadCell.title = displayThreadName;
@@ -414,59 +396,18 @@ async function createMessageViewerModal(unreadSince = 0) {
       row.appendChild(threadCell);
       
       // Timestamp cell
-      const timestampCell = document.createElement('td');
+      const timestampCell = createLogCell({ secondary: true, nowrap: true, minWidth: '150px' });
       timestampCell.textContent = formatTimestamp(msg.timestamp);
-      timestampCell.style.cssText = `
-        padding: 11px 16px;
-        font-size: var(--system-13-font-size);
-        line-height: 1.4;
-        color: rgb(var(--ig-secondary-text));
-        font-family: var(--font-family-system);
-        vertical-align: top;
-        white-space: nowrap;
-        min-width: 150px;
-      `;
       row.appendChild(timestampCell);
 
       // Delete button cell
-      const deleteCell = document.createElement('td');
-      deleteCell.style.cssText = `
-        padding: 6px 10px;
-        text-align: right;
-        vertical-align: top;
-        white-space: nowrap;
-        width: 1%;
-      `;
-      const deleteButton = document.createElement('button');
+      const { cell: deleteCell, button: deleteButton } = createLogAction('Delete message');
       deleteButton.innerHTML = `
         <svg aria-label="Delete" fill="currentColor" height="16" role="img" viewBox="0 0 24 24" width="16">
           <title>Delete</title>
           <path d="M20.654 5.717h-3.605V4.039A2.041 2.041 0 0 0 15.01 2H8.99a2.041 2.041 0 0 0-2.039 2.039v1.678H3.347a.75.75 0 1 0 0 1.5h.806v12.744A2.041 2.041 0 0 0 6.191 22h11.618a2.041 2.041 0 0 0 2.038-2.039V7.217h.807a.75.75 0 1 0 0-1.5ZM8.451 4.039a.539.539 0 0 1 .539-.539h6.02a.539.539 0 0 1 .539.539v1.678H8.451Zm9.896 15.922a.539.539 0 0 1-.538.539H6.191a.539.539 0 0 1-.538-.539V7.217h12.694ZM9.872 17.5a.75.75 0 0 0 .75-.75V10.5a.75.75 0 0 0-1.5 0v6.25c0 .414.336.75.75.75Zm4.256 0a.75.75 0 0 0 .75-.75V10.5a.75.75 0 0 0-1.5 0v6.25c0 .414.336.75.75.75Z"></path>
         </svg>
       `;
-      deleteButton.setAttribute('aria-label', 'Delete message');
-      deleteButton.style.cssText = `
-        background: transparent;
-        color: rgb(var(--ig-secondary-text));
-        border: none;
-        border-radius: 50%;
-        padding: 6px;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        transition: all 0.2s;
-        width: 28px;
-        height: 28px;
-      `;
-      deleteButton.onmouseover = () => {
-        deleteButton.style.background = 'rgba(var(--ig-primary-text), 0.1)';
-        deleteButton.style.color = 'rgb(var(--ig-primary-text))';
-      };
-      deleteButton.onmouseout = () => {
-        deleteButton.style.background = 'transparent';
-        deleteButton.style.color = 'rgb(var(--ig-secondary-text))';
-      };
       deleteButton.onclick = async (e) => {
         e.stopPropagation();
         if (confirm(`Are you sure you want to delete this message from the log?`)) {
@@ -481,6 +422,11 @@ async function createMessageViewerModal(unreadSince = 0) {
               }
             }
           }
+          // Drop any stored image with it, so removing an entry from the log
+          // doesn't leave its bytes orphaned in IndexedDB.
+          if (window.Instafn && window.Instafn.deleteLoggedMedia) {
+            window.Instafn.deleteLoggedMedia(msg.id);
+          }
           // Remove row from table
           row.remove();
           // Keep the trailing divider off whatever row is now last.
@@ -489,23 +435,10 @@ async function createMessageViewerModal(unreadSince = 0) {
           }
           // If no more messages, show empty state
           if (tbody.children.length === 0) {
-            const emptyRow = document.createElement('tr');
-            const emptyCell = document.createElement('td');
-            emptyCell.colSpan = headers.length;
-            emptyCell.textContent = 'No deleted messages yet';
-            emptyCell.style.cssText = `
-              padding: 40px;
-              text-align: center;
-              color: rgb(var(--ig-secondary-text));
-              font-size: var(--system-14-font-size);
-              font-family: var(--font-family-system);
-            `;
-            emptyRow.appendChild(emptyCell);
-            tbody.appendChild(emptyRow);
+            tbody.appendChild(createLogEmptyRow(headers.length, 'No deleted messages yet'));
           }
         }
       };
-      deleteCell.appendChild(deleteButton);
       row.appendChild(deleteCell);
       
       tbody.appendChild(row);
@@ -519,9 +452,6 @@ async function createMessageViewerModal(unreadSince = 0) {
     }
   }
 
-  table.appendChild(thead);
-  table.appendChild(tbody);
-  tableContainer.appendChild(table);
   
   // Assemble modal content
   content.appendChild(tableContainer);
@@ -532,6 +462,7 @@ async function createMessageViewerModal(unreadSince = 0) {
     const originalHandler = closeBtn.onclick;
     closeBtn.onclick = () => {
       if (originalHandler) originalHandler();
+      releaseObjectUrls();
       messageViewerModal = null;
     };
   }

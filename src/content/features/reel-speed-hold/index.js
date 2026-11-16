@@ -116,10 +116,13 @@ function ensureStyle() {
       display: inline-flex !important;
       align-items: center !important;
       gap: 5px !important;
-      background: rgba(0, 0, 0, 0.85) !important;
-      color: white !important;
+      background-color: #2b303680 !important;
+      backdrop-filter: blur(45px) !important;
+      -webkit-backdrop-filter: blur(45px) !important;
+      box-shadow: 0 2px 16px #0c10141a, 0 4px 40px #0c10141a !important;
+      color: rgb(var(--ig-primary-text, 245, 245, 245)) !important;
       padding: 6px 10px !important;
-      border-radius: 16px !important;
+      border-radius: 999px !important;
       font-size: 13px !important;
       font-weight: 600 !important;
       white-space: nowrap !important;
@@ -280,9 +283,25 @@ function isInteractiveControl(target) {
   if (!target?.closest) return false;
   // The scrubber (our own timeline) — dragging it must not start fast-forward.
   if (target.closest('[class*="instafn-reel-scrubber"]')) return true;
-  if (target.closest('a, [role="link"], input, textarea, [contenteditable="true"]')) {
-    return true;
+
+  // A feed-embedded reel is wrapped in a permalink <a href="/reels/<id>/"> that
+  // covers the whole video. That wrapper is the video surface, NOT a control, so
+  // pressing it should still fast-forward (the trailing navigation click is
+  // swallowed by onClickCapture). Any OTHER link — profile, audio, hashtags — is
+  // a real control and keeps its normal behavior.
+  const link = target.closest("a[href], [role='link']");
+  if (link) {
+    let path = "";
+    try {
+      path = new URL(link.href || "", location.origin).pathname;
+    } catch (e) {
+      /* non-URL link */
+    }
+    const isPermalinkWrapper = /^\/(reels?|p)\/[^/]+\/?$/.test(path);
+    if (!isPermalinkWrapper) return true;
   }
+
+  if (target.closest('input, textarea, [contenteditable="true"]')) return true;
   const labeled = target.closest("[aria-label]");
   const label = labeled?.getAttribute("aria-label") || "";
   return /^(Like|Unlike|Comment|Repost|Share|Save|Remove|More|Follow|Following|Audio)\b/i.test(

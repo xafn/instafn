@@ -1,24 +1,20 @@
-.instafn-reel-container {
+/* The scrubber is a child of the video's surface, so it shares its scrolling,
+   clipping, transforms, and opacity transitions. */
+.instafn-scrubber-host {
   position: relative !important;
-  isolation: isolate !important;
 }
 
 .instafn-reel-scrubber {
   position: absolute !important;
-  bottom: -4px !important;
-  left: 0 !important;
-  right: 0 !important;
-  padding: 4px 0 4px 0 !important;
+  /* left / top / width are set inline per-frame from the video's rect. All the
+     padding is ABOVE the track so the 6px bar sits flush against the video's
+     bottom edge, while still giving a larger area to grab. Keep this in sync
+     with BAR_HEIGHT in videoScrubber.js (8 padding + 6 track = 14). */
+  padding: 8px 0 0 0 !important;
   z-index: 2147483647 !important;
   pointer-events: none !important;
-  opacity: 0 !important;
-  transition: opacity 0.3s ease !important;
-  isolation: isolate !important;
-}
-
-.instafn-reel-container:hover .instafn-reel-scrubber,
-.instafn-reel-container:active .instafn-reel-scrubber {
-  opacity: 1 !important;
+  opacity: var(--instafn-video-opacity, 1) !important;
+  transition: none !important;
 }
 
 .instafn-reel-scrubber-track {
@@ -27,10 +23,26 @@
   background: rgba(0, 0, 0, 0.5) !important;
   position: relative !important;
   cursor: pointer !important;
-  pointer-events: auto !important;
-  overflow: hidden !important;
+  /* Only intercept clicks while the bar is actually shown, so the hidden strip
+     doesn't swallow taps meant for Instagram's own UI. */
+  pointer-events: none !important;
+  opacity: 0 !important;
+  transition: opacity 0.2s ease !important;
+  overflow: visible !important;
   box-shadow: 0 -8px 16px rgba(0, 0, 0, 0.5) !important;
   z-index: 1 !important;
+}
+
+.instafn-reel-scrubber.instafn-scrubber-visible .instafn-reel-scrubber-track {
+  pointer-events: auto !important;
+  opacity: 1 !important;
+}
+
+/* Extend the hit target above and below the visible 6px bar. */
+.instafn-reel-scrubber-track::before {
+  content: "" !important;
+  position: absolute !important;
+  inset: -4px 0 -4px 0 !important;
 }
 
 .instafn-reel-scrubber-progress {
@@ -42,37 +54,11 @@
   border-top-right-radius: 3px !important;
   border-bottom-right-radius: 3px !important;
   width: 0%;
-  transition: width 0.1s linear;
+  transition: none !important;
   z-index: 2 !important;
   min-width: 0 !important;
   will-change: width !important;
   display: block !important;
-}
-
-.instafn-reel-scrubber-handle {
-  position: absolute !important;
-  top: 50% !important;
-  left: 0%;
-  width: 0px !important;
-  height: 0px !important;
-  background: transparent !important;
-  border-radius: 0 !important;
-  transform: translate(-50%, -50%) !important;
-  opacity: 0 !important;
-  transition: opacity 0.2s !important;
-  pointer-events: none !important;
-  box-shadow: none !important;
-}
-
-.instafn-reel-scrubber-handle.scrubbing {
-  transition:
-    opacity 0.2s,
-    left 0s !important;
-}
-
-.instafn-reel-container:hover .instafn-reel-scrubber-handle,
-.instafn-reel-container:active .instafn-reel-scrubber-handle {
-  opacity: 0 !important;
 }
 
 .instafn-reel-time-pill {
@@ -80,10 +66,15 @@
   bottom: 28px !important;
   left: 50% !important;
   transform: translateX(-50%) !important;
-  background: rgba(0, 0, 0, 0.85) !important;
-  color: white !important;
+  /* Matches the toast pill's surface (.instafn-toast-pill): translucent fill +
+     heavy backdrop blur + layered shadow. Type stays the scrubber's own. */
+  background-color: #2b303680 !important;
+  backdrop-filter: blur(45px) !important;
+  -webkit-backdrop-filter: blur(45px) !important;
+  box-shadow: 0 2px 16px #0c10141a, 0 4px 40px #0c10141a !important;
+  color: rgb(var(--ig-primary-text, 245, 245, 245)) !important;
   padding: 6px 10px !important;
-  border-radius: 16px !important;
+  border-radius: 999px !important;
   font-size: 13px !important;
   font-weight: 600 !important;
   white-space: nowrap !important;

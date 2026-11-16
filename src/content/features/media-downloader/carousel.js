@@ -6,6 +6,7 @@
  * slide, every item as separate files, or every item bundled into one .zip.
  */
 
+import { activeDotIndex, findDotStrips } from "../_shared/carouselDots.js";
 import { createModal } from "../../ui/modal.js";
 import { showToast, CHECK_ICON } from "../../ui/toast.js";
 import { downloadMedia, maybePromptQuality } from "./downloader.js";
@@ -150,17 +151,13 @@ function matchByVisibleMedia(root, list) {
   });
 }
 
-// Fallback: the active carousel dot. IG marks the current dot with an extra
-// class, so it's the odd-one-out among the dot classNames. Correct whenever the
-// dot strip isn't windowed (i.e. most carousels).
+// Fallback: the active carousel dot (see ../_shared/carouselDots.js for how it
+// is read out of each dot markup). On the classic markup this is only correct
+// while the dot strip isn't windowed — i.e. most carousels; the newer markup
+// keeps every dot in the DOM and flags the active one, so it's exact.
 function matchByActiveDot(root) {
-  const strip = root.querySelector("._acnc");
-  if (!strip) return -1;
-  const dots = Array.from(strip.querySelectorAll(":scope > ._acnb"));
-  if (dots.length < 2) return -1;
-  const counts = {};
-  dots.forEach((d) => (counts[d.className] = (counts[d.className] || 0) + 1));
-  return dots.findIndex((d) => counts[d.className] === 1);
+  const strip = findDotStrips(root)[0];
+  return strip ? activeDotIndex(strip) : -1;
 }
 
 function currentCarouselIndex(root, list) {

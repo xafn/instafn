@@ -322,6 +322,9 @@
               </div>
               <label class="toggle"><input type="checkbox" id="enableMessageLogger" /><span class="toggle-slider"></span></label>
             </div>
+            <div class="setting-nested" id="nestedMessageLogger">
+              <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Log Deleted Photos</span><span class="setting-description">Saves deleted DM photos in the message log. Keeps the 5 most recent photos loaded by Instagram, plus any that get deleted. Photos stay on this device.</span></div><label class="toggle"><input type="checkbox" id="logDeletedMedia" /><span class="toggle-slider"></span></label></div></div>
+            </div>
           </div>
           <div class="setting">
             <div class="setting-content">
@@ -354,6 +357,15 @@
 
         <!-- Video & Media -->
         <div class="section-content" data-section="media">
+          <div class="setting">
+            <div class="setting-content">
+              <div class="setting-info">
+                <span class="setting-title">Quick Send</span>
+                <span class="setting-description">Hold the share button, then drag to a recent recipient and release to send. Release elsewhere to dismiss.</span>
+              </div>
+              <label class="toggle"><input type="checkbox" id="enableQuickSend" /><span class="toggle-slider"></span></label>
+            </div>
+          </div>
           <div class="setting">
             <div class="setting-content">
               <div class="setting-info">
@@ -449,7 +461,6 @@
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Hide Stories Tray</span></div><label class="toggle"><input type="checkbox" id="hideStoriesTray" /><span class="toggle-slider"></span></label></div></div>
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Hide Notes Tray</span></div><label class="toggle"><input type="checkbox" id="hideNotesTray" /><span class="toggle-slider"></span></label></div></div>
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Disable Search Tab</span></div><label class="toggle"><input type="checkbox" id="disableTabSearch" /><span class="toggle-slider"></span></label></div></div>
-          <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Disable Explore Tab</span></div><label class="toggle"><input type="checkbox" id="disableTabExplore" /><span class="toggle-slider"></span></label></div></div>
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Disable Reels Tab</span></div><label class="toggle"><input type="checkbox" id="disableTabReels" /><span class="toggle-slider"></span></label></div></div>
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Disable Messages Tab</span></div><label class="toggle"><input type="checkbox" id="disableTabMessages" /><span class="toggle-slider"></span></label></div></div>
           <div class="setting"><div class="setting-content"><div class="setting-info"><span class="setting-title">Disable Notifications Tab</span></div><label class="toggle"><input type="checkbox" id="disableTabNotifications" /><span class="toggle-slider"></span></label></div></div>

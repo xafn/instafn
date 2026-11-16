@@ -66,10 +66,52 @@ export function setButtonLoading(item, on) {
   });
 }
 
+// The heart. Stories that can't be shared (sharing off, close-friends, some
+// music stickers) render NO Send button at all, so Like is the only action
+// control guaranteed to be there — it's the anchor of last resort.
+export const LIKE_SELECTOR =
+  'svg[aria-label="Like"], svg[aria-label="Unlike"]';
+
 /** The send/paper-plane action button inside `container`, or null. */
 export function findSendButton(container) {
   const svg = container?.querySelector?.(SEND_SELECTOR);
   return svg ? svg.closest('[role="button"], button') : null;
+}
+
+/** The like/heart action button inside `container`, or null. */
+export function findLikeButton(container) {
+  const svg = container?.querySelector?.(LIKE_SELECTOR);
+  return svg ? svg.closest('[role="button"], button') : null;
+}
+
+/**
+ * True when `node` lives in the open story viewer.
+ *
+ * inject-posts scans every <article>/<section> on the page, and the story
+ * viewer's reply bar looks enough like a post action bar (Like + Send, no
+ * <article> of its own on some routes) that it matched — producing a SECOND,
+ * "post"-surfaced download button next to the story one, bound to whatever
+ * shortcode happened to be left in the feed behind the viewer.
+ *
+ * Two signals, because neither alone is enough: the /stories/ route covers
+ * tap-through, and the markup check covers the window right after you open the
+ * tray, when IG mounts the viewer *before* it flips the URL (which is exactly
+ * why the duplicate only ever appeared on the first story of a tray). A story
+ * viewer is the only surface with a reply textarea plus a story pager and no
+ * Comment button — the post lightbox always has Comment.
+ */
+export function isStorySurface(node) {
+  if (!node) return false;
+  if (location.pathname.startsWith("/stories/")) return true;
+  const viewer = node.closest?.('[role="dialog"], article[role="presentation"]');
+  if (!viewer) return false;
+  return (
+    !!viewer.querySelector("textarea") &&
+    !!viewer.querySelector(
+      'svg[aria-label="Next"], svg[aria-label="Previous"]'
+    ) &&
+    !viewer.querySelector('svg[aria-label="Comment"]')
+  );
 }
 
 /** Lowest common ancestor of two nodes. */

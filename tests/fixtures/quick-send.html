@@ -1,0 +1,32 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Quick Send interaction fixture</title>
+<style>
+:root { --ig-primary-text: 245,245,245; --ig-elevated-background: 38,38,38; color-scheme:dark; }
+body { margin:0; background:#101010; color:#f5f5f5; font:14px system-ui; min-height:1500px; }
+main { width:440px; margin:70px auto; } article { border:1px solid #333; border-radius:18px; padding:20px; background:#171717; }
+.media { height:240px; border-radius:12px; margin:18px 0; background:linear-gradient(135deg,#52496a,#ac8074); display:grid;place-items:center;font-size:36px;color:#fff8; }
+button { color:inherit; background:none; border:0; cursor:pointer; padding:10px; } #share { display:block; }
+[role=dialog] { position:fixed;left:calc(50% - 200px);top:100px;width:400px; background:#262626; border:1px solid #444; padding:20px; z-index:20; }
+.row { display:flex;align-items:center;gap:12px;padding:10px; } .row img { width:40px;height:40px;border-radius:50%; }
+</style></head><body><main><h1>Quick send</h1><p>Hold to open. Hover to preview. Release to send.</p><article><strong>weekend.journal</strong> <a class="permalink" href="/p/DfE86pmE1X4/"><time>2h</time></a><div class="media">Sunday, slowly.</div><button id="share" aria-label="Share"><svg aria-label="Share" width="24" height="24" viewBox="0 0 24 24"><path d="M13.973 20.046 21.77 6.928C22.8 5.195 21.55 3 19.535 3H4.466C2.138 3 .984 5.825 2.646 7.456l4.842 4.752 1.723 7.121c.548 2.266 3.571 2.721 4.762.717Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="m7.488 12.208 8.027-4.567" stroke="currentColor" stroke-width="2"/></svg></button></article></main>
+<script>
+window.shareCount=0; window.sendCount=0; window.selectedNames=[];
+window.chrome={runtime:{getURL:path=>'/src/'+path}};
+window.require=name=>({DTSGInitialData:{token:'test-dtsg'},LSD:{token:'test-lsd'},CurrentUserInitialData:{ACCOUNT_ID:'123'}})[name];
+document.cookie='ds_user_id=123; path=/';
+const image=name=>'https://scontent.cdninstagram.com/'+name+'.jpg';
+window.items=[
+ {__typename:'ShareSheetUser',pk:'11',username:'alex.river',profile_pic_url:image('alex')},
+ {__typename:'ShareSheetThread',thread_id:'340282366841710301281159903481315507181',thread_title:'Weekend crew',thread_image_url:image('crew')},
+ {__typename:'ShareSheetUser',pk:'22',username:'sam.chen',profile_pic_url:image('sam')},
+ {__typename:'ShareSheetUser',pk:'33',username:'morgan',profile_pic_url:image('morgan')}
+];
+document.querySelector('#share').onclick=()=>{
+ window.shareCount++;
+ const dialog=document.createElement('div');dialog.setAttribute('role','dialog');
+ dialog.textContent='Native share menu'; document.body.append(dialog);
+};
+</script><script type="module">
+import {initQuickSend} from '/src/content/features/quick-send/index.js';
+window.initQuickSend=initQuickSend; initQuickSend(true); window.ready=true;
+</script></body></html>

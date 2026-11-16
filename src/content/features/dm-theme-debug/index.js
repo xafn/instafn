@@ -1,29 +1,9 @@
-// DM Background + bubble/reaction theming
-//
-// IG web never applies chat themes; we render them from the private mobile API
-// (the only place the theme lives on web).
-//
-//   GET /api/v1/direct_v2/threads/{canonicalId}/  -> thread.theme_data
-// theme_data ships BOTH colour modes:
-//   - top level         = light / "NORMAL" (app_color_mode:"NORMAL")
-//   - alternative_themes = the other mode(s), e.g. app_color_mode:"DARK"
-// Each variant has: gradient_colors (outgoing bubble), incoming_message_bubble_color,
-// thread_background_color + thread_background_asset (the real background image),
-// inbound/outbound_message_text_color, reaction_pill_color, emphasized_action_color.
-// We pick the variant matching IG's current mode (its own __fb-dark-mode toggle).
-//
-// The `/direct/t/<id>` URL id is a thread_key (REST 500s); we resolve the
-// canonical id via the inbox once and cache it.
-//
-// Network discipline (privacy/efficiency): the theme is cached PER CHAT
-// (themeCache, keyed by canonicalId, TTL 10 min). Switching between chats, the
-// keep-alive poll, focus and dark/light flips all read the cache and do NOT ping
-// IG. We only hit the network on a cache miss (first view of a chat), a TTL
-// expiry, or a detected live theme change ("changed the theme to" admin message,
-// which forces a refetch). Unresolved chats are negatively cached for 60s so the
-// inbox isn't re-pinged every poll.
+// DM background, bubbles and reactions from Instagram's web thread-detail query.
+// The query accepts the URL's thread_key and returns both colour modes and the
+// background image. Cache per account/chat for 10 minutes; live theme changes
+// explicitly refresh it. No REST inbox lookup or mobile API is needed.
+import { requestTheme, themeAccount } from "./theme-api.js";
 
-const IG_APP_ID = "936619743392459";
 const DEFAULT_THEME_ID = "3259963564026002";
 const STYLE_ID = "instafn-dm-theme-style";
 const THREADLIST_STYLE_ID = "instafn-dm-threadlist-style";
@@ -55,18 +35,11 @@ let htmlObserver = null;
 let pollTimer = null;
 let currentUrlId = null;
 let lastAppliedKey = null;
-let resolving = false;
+const refreshing = new Map();
+let currentAccount = null;
 let lastDark = null;
-const canonicalByUrlId = new Map();
-// Per-chat theme cache so switching chats / polling / focus does NOT re-ping IG.
-// canonicalId -> { theme, ts }. Only a cache miss, a TTL expiry, or a detected
-// live theme change actually hits the network.
-const themeCache = new Map();
-const THEME_TTL_MS = 10 * 60 * 1000; // refetch a given chat's theme at most once / 10 min
-// Negative cache for canonical-id resolution so we don't re-ping the inbox every
-// poll for a chat that didn't resolve.
-const canonicalMissAt = new Map();
-const CANONICAL_MISS_TTL_MS = 60 * 1000;
+const themeCache = new Map(); // urlId -> { theme, ts }, cleared on account changes
+const THEME_TTL_MS = 10 * 60 * 1000;
 // After a failed fetch, pause AUTOMATIC retries (poll/focus) for this long so a
 // rate-limit / outage doesn't make us hammer IG. Explicit actions (chat switch,
 // live theme change) still retry immediately.
@@ -78,29 +51,6 @@ function parseThreadIdFromPath(pathname = window.location.pathname) {
   return m ? m[1] : null;
 }
 
-function csrfToken() {
-  const m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
-  return m ? decodeURIComponent(m[1]) : "";
-}
-
-async function igGetJson(path) {
-  // Throws on network/HTTP failure (callers run inside refresh()'s try/catch,
-  // which surfaces it as the header "theme failed" status). A successful response
-  // with no theme is NOT an error — that's handled upstream as "no theme".
-  const res = await fetch("https://www.instagram.com" + path, {
-    method: "GET",
-    credentials: "include",
-    headers: {
-      "X-IG-App-ID": IG_APP_ID,
-      "X-Requested-With": "XMLHttpRequest",
-      "X-CSRFToken": csrfToken(),
-      Accept: "application/json",
-    },
-  });
-  if (!res.ok) throw new Error("HTTP " + res.status + " " + res.statusText + " — GET " + path);
-  return await res.json();
-}
-
 function threadContainer() {
   return (
     document.querySelector('[data-pagelet="IGDMessagesList"]') ||
@@ -108,6 +58,17 @@ function threadContainer() {
     document.querySelector('[aria-label*="Messages in conversation"]') ||
     null
   );
+}
+
+// Instagram changes /direct/t/... to /p/... or /reel/... for media dialogs.
+// Keep the chat's identity while its message list is still mounted behind the
+// overlay. A real navigation removes that list (or uses a different route).
+function displayedThreadId() {
+  const routeId = parseThreadIdFromPath();
+  if (routeId) return routeId;
+  if (!currentUrlId || !/^\/(?:p|reel|reels)\/[^/]+/.test(window.location.pathname)) return null;
+  const list = threadContainer();
+  return list && !list.closest('[role="dialog"], [aria-modal="true"]') ? currentUrlId : null;
 }
 
 // The whole conversation pane (header + message list + composer): the nearest
@@ -172,8 +133,8 @@ function gradientCss(colors) {
 function largestAsset(asset) {
   if (!asset || typeof asset !== "object") return null;
   const order = [
-    "two_thousand_forty_eight", "one_thousand_twenty_four", "seven_hundred_twenty",
-    "four_hundred_eighty", "two_hundred", "one_hundred", "seventy_five", "fifty",
+    "url_2048", "two_thousand_forty_eight", "url_1024", "one_thousand_twenty_four", "seven_hundred_twenty",
+    "url_480", "four_hundred_eighty", "two_hundred", "one_hundred", "seventy_five", "fifty",
   ];
   for (const k of order) if (typeof asset[k] === "string" && /^https?:/.test(asset[k])) return asset[k];
   for (const k of Object.keys(asset)) if (typeof asset[k] === "string" && /^https?:/.test(asset[k])) return asset[k];
@@ -194,34 +155,6 @@ function pickVariant(td, dark) {
     usable[0] ||
     td
   );
-}
-
-function extractTheme(thread) {
-  if (!thread) return null;
-  const td = thread.theme_data;
-  const themeId = (thread.theme && thread.theme.id) || (td && td.theme_id) || null;
-  return { themeId, name: (td && td.name) || null, data: td || null };
-}
-
-async function fetchTheme(canonicalId) {
-  const json = await igGetJson(
-    "/api/v1/direct_v2/threads/" + canonicalId +
-      "/?visual_message_return_type=unseen&limit=1"
-  );
-  return extractTheme(json && json.thread);
-}
-
-// Cached theme fetch. Returns the cached theme unless it's stale, forceFetch is
-// set, or the cached entry is "partial" (colors only, derived from the inbox
-// response — it lacks the background image, so we must do the full thread fetch).
-async function fetchThemeCached(canonicalId, forceFetch) {
-  const cached = themeCache.get(canonicalId);
-  if (!forceFetch && cached && !cached.partial && Date.now() - cached.ts < THEME_TTL_MS) {
-    return cached.theme;
-  }
-  const theme = await fetchTheme(canonicalId);
-  themeCache.set(canonicalId, { theme, ts: Date.now(), partial: false });
-  return theme;
 }
 
 function clearTheme() {
@@ -378,7 +311,12 @@ function applyTheme(themeData, dark) {
   // The message-bar (input pill) colour — also reused for reaction pills so they
   // match. AI themes ship a near-black composer_input_background_color, so for them
   // derive from the lavender accent (darker in dark mode, lighter in light mode).
-  const isAITheme = /ai theme/i.test((themeData.name || "").trim());
+  // The web query no longer includes the theme name. Generated themes can
+  // return a near-black input, so apply the old tint to that palette too.
+  const channels = composerInput && [composerInput.r, composerInput.g, composerInput.b];
+  const isAITheme = /ai theme/i.test((themeData.name || "").trim()) ||
+    !!(channels && composerInput.a >= 0.9 && Math.max(...channels) <= 48 &&
+      Math.max(...channels) - Math.min(...channels) <= 12);
   const lavBase = outSolid || inc || bgColor;
   let pillColor = composerInput;
   if (isAITheme && lavBase) {
@@ -478,6 +416,19 @@ function applyTheme(themeData, dark) {
         "{background-color:" + card + " !important;background-image:none !important;}"
     );
   }
+  // The pinned-message carousel is a sibling of the message list, so the card
+  // rules above cannot reach it. Its outer surface uses the same background
+  // classes as rich cards; require the pin icon to avoid matching other cards.
+  const pinned = P + '.xz9dl7a.xpdmqnj.xsag5q8.x1g0dm76:has(svg[aria-label="Pinned message icon"])';
+  const pinnedBg = inc || composerInput || bgColor;
+  if (pinnedBg) {
+    rules.push(pinned + "{background-color:" + rgbaStr(pinnedBg) +
+      " !important;background-image:none !important;border-color:" + rgbaStr(pinnedBg) + " !important;}");
+  }
+  const pinnedText = incText || navText;
+  if (pinnedText) {
+    rules.push(pinned + ", " + pinned + " *{color:" + rgbaStr(pinnedText) + " !important;}");
+  }
   // Reaction pill (e.g. "❤️ 2" under a message) = the SAME colour as the message
   // bar (input pill). Target the pill container by its distinctive class combo.
   if (pillColor) {
@@ -547,60 +498,6 @@ function applyTheme(themeData, dark) {
   return true;
 }
 
-// One inbox call returns ~20 threads. Cache the canonical-id resolution for ALL
-// of them (keyed by every id form IG might put in the URL) AND a PARTIAL theme
-// (colors from the inbox; no background image) per thread. So after the first
-// inbox fetch, switching to any recent chat needs no inbox call, and its colours
-// can paint instantly while the full thread (with the bg image) loads.
-function ingestInboxThreads(threads) {
-  const now = Date.now();
-  for (const t of threads) {
-    const cid = String(t.thread_id || t.thread_v2_id || "");
-    if (!cid) continue;
-    [t.thread_id, t.thread_v2_id, t.thread_fbid].forEach((k) => {
-      if (k != null) canonicalByUrlId.set(String(k), cid);
-    });
-    if (!t.is_group) {
-      (t.users || []).forEach((u) => {
-        [u.pk, u.fbid, u.id, u.interop_messaging_user_fbid].forEach((k) => {
-          if (k != null) canonicalByUrlId.set(String(k), cid);
-        });
-      });
-    }
-    const existing = themeCache.get(cid);
-    if (!existing || existing.partial) {
-      themeCache.set(cid, { theme: extractTheme(t), ts: now, partial: true });
-    }
-  }
-}
-
-async function resolveCanonicalId(urlId) {
-  if (canonicalByUrlId.has(urlId)) return canonicalByUrlId.get(urlId);
-  // Don't hammer the inbox for a chat we just failed to resolve (e.g. not in the
-  // top-20 inbox). Retry at most once a minute.
-  const missTs = canonicalMissAt.get(urlId);
-  if (missTs && Date.now() - missTs < CANONICAL_MISS_TTL_MS) return null;
-  const inbox = await igGetJson(
-    "/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=1&persistentBadging=true&limit=20"
-  );
-  const threads = (inbox && inbox.inbox && inbox.inbox.threads) || [];
-  ingestInboxThreads(threads);
-  if (canonicalByUrlId.has(urlId)) {
-    canonicalMissAt.delete(urlId);
-    return canonicalByUrlId.get(urlId);
-  }
-  // Fuzzy fallback for a urlId form ingest didn't key directly.
-  const pick = threads.find((t) => JSON.stringify(t).indexOf(urlId) !== -1);
-  const id = pick && String(pick.thread_id || pick.thread_v2_id || "");
-  if (id) {
-    canonicalByUrlId.set(urlId, id);
-    canonicalMissAt.delete(urlId);
-    return id;
-  }
-  canonicalMissAt.set(urlId, Date.now());
-  return null;
-}
-
 // The current chat's already-resolved theme, kept in memory so we can re-apply it
 // instantly (switching back to a chat, or after IG re-renders the pane) with no
 // await and no network.
@@ -611,8 +508,9 @@ let current = null; // { urlId, theme }
 // present, and otherwise (re)applies — so it themes the pane the moment it renders
 // and restores styling if IG re-rendered over it.
 function applyCurrent(forceApply) {
+  if (currentAccount !== themeAccount()) { syncAccount(); return; }
   if (!current) return;
-  const urlId = parseThreadIdFromPath();
+  const urlId = displayedThreadId();
   if (!urlId || urlId !== current.urlId) return;
   const theme = current.theme;
   const dark = isDarkMode();
@@ -628,6 +526,7 @@ function applyCurrent(forceApply) {
     !!document.querySelector("[data-instafn-dm-bg]");
   if (!forceApply && key === lastAppliedKey && (!hasTheme || themed)) return;
   if (hasTheme) {
+    clearTheme();
     if (applyTheme(theme.data, dark)) lastAppliedKey = key;
   } else {
     clearTheme();
@@ -635,10 +534,26 @@ function applyCurrent(forceApply) {
   }
 }
 
-// Resolve the current chat's theme (canonical id + theme, both cached) into
-// `current`, then apply. Network only on cache miss / TTL expiry / forceFetch.
+function syncAccount() {
+  const owner = themeAccount();
+  if (owner !== currentAccount) {
+    currentAccount = owner;
+    themeCache.clear();
+    errorBackoffAt.clear();
+    refreshing.clear();
+    current = null;
+    lastAppliedKey = null;
+    clearTheme();
+    setThemeStatus("idle");
+  }
+  return owner;
+}
+
+// Resolve themes by URL key directly. Different chats can load independently;
+// a slow response from a previous chat must never style or flag the current one.
 async function refresh(forceApply, forceFetch) {
-  const urlId = parseThreadIdFromPath();
+  const owner = syncAccount();
+  const urlId = displayedThreadId();
   if (!urlId) {
     clearTheme();
     lastAppliedKey = null;
@@ -646,67 +561,60 @@ async function refresh(forceApply, forceFetch) {
     setThemeStatus("idle");
     return;
   }
-  // After a fetch error, let only EXPLICIT actions (chat switch / live theme change)
-  // retry within the backoff window; suppress the poll/focus auto-retries so we
-  // don't hammer IG (e.g. during a rate-limit) and risk a block.
-  const auto = !forceApply && !forceFetch;
-  if (auto) {
-    const eb = errorBackoffAt.get(urlId);
-    if (eb && Date.now() - eb < ERROR_BACKOFF_MS) return;
-  }
-  if (resolving) return;
-  resolving = true;
-  // Show the spinner only when this will actually touch the network (a cache miss,
-  // a stale/partial entry, or a forced refetch) — fully-cached chats apply instantly.
-  const cid0 = canonicalByUrlId.get(urlId);
-  const cached0 = cid0 ? themeCache.get(cid0) : null;
-  const willFetch =
-    forceFetch || !cid0 || !cached0 || cached0.partial || Date.now() - cached0.ts >= THEME_TTL_MS;
-  // Spinner only on a COLD load (nothing to show yet). If colours are already
-  // cached (partial from the inbox, or a full revisit), paint them and let the
-  // background-image upgrade fetch silently — no spinner.
-  const havePaint = !!(cached0 && cached0.theme && cached0.theme.data);
-  if (willFetch && !havePaint) setThemeStatus("loading");
-  try {
-    const canonicalId = await resolveCanonicalId(urlId);
-    if (parseThreadIdFromPath() !== urlId) return;
-    if (!canonicalId) {
-      // Couldn't resolve the thread (not in inbox) — not a fetch error; just no theme.
+  const cached = themeCache.get(urlId);
+  if (cached) {
+    current = { urlId, theme: cached.theme };
+    applyCurrent(forceApply);
+    if (!forceFetch && Date.now() - cached.ts < THEME_TTL_MS) {
       setThemeStatus("idle");
       return;
     }
-    // Phase 1: paint colours immediately from the inbox-derived partial theme (no
-    // extra network) so the chat isn't blank while the full theme loads.
-    if (willFetch) {
-      const partial = themeCache.get(canonicalId);
-      if (partial && partial.theme && partial.theme.data) {
-        current = { urlId, theme: partial.theme };
-        applyCurrent(forceApply);
-      }
-    }
-    // Phase 2: full theme (adds the background image). No-ops the network if a
-    // fresh full entry already exists (e.g. a cached revisit).
-    const theme = await fetchThemeCached(canonicalId, forceFetch);
-    if (parseThreadIdFromPath() !== urlId) return;
-    current = { urlId, theme };
+  }
+  // An overlay can reuse/reapply the cached theme, but the page bridge only
+  // queries an open /direct/t/... route. Resume refreshes when the dialog closes.
+  if (parseThreadIdFromPath() !== urlId) return;
+  const active = refreshing.get(urlId);
+  if (active) {
+    // A live theme change during a request needs one follow-up after it settles.
+    if (forceFetch) active.again = true;
+    return;
+  }
+  const lastError = errorBackoffAt.get(urlId);
+  if (!forceApply && !forceFetch && lastError && Date.now() - lastError < ERROR_BACKOFF_MS) return;
+  const entry = { again: false };
+  refreshing.set(urlId, entry);
+  if (!cached?.theme?.data) setThemeStatus("loading");
+  try {
+    const theme = await requestTheme(urlId);
+    if (owner !== themeAccount() || refreshing.get(urlId) !== entry) return;
+    themeCache.set(urlId, { theme, ts: Date.now() });
     errorBackoffAt.delete(urlId);
+    if (displayedThreadId() !== urlId) return;
+    current = { urlId, theme };
     setThemeStatus("idle");
-    applyCurrent(willFetch ? true : forceApply);
-  } catch (e) {
+    applyCurrent(true);
+  } catch (error) {
+    if (owner !== themeAccount() || refreshing.get(urlId) !== entry) return;
     errorBackoffAt.set(urlId, Date.now());
-    setThemeStatus("error", (e && (e.stack || e.message)) || String(e));
+    if (parseThreadIdFromPath() === urlId) {
+      setThemeStatus("error", error?.message || String(error));
+    }
   } finally {
-    resolving = false;
+    if (refreshing.get(urlId) === entry) {
+      refreshing.delete(urlId);
+      if (entry.again && owner === themeAccount() && parseThreadIdFromPath() === urlId) refresh(true, true);
+    }
   }
 }
 
 function handleNavigation() {
-  const urlId = parseThreadIdFromPath();
+  const urlId = displayedThreadId();
   if (urlId !== currentUrlId) {
     currentUrlId = urlId;
     lastAppliedKey = null;
     current = null;
     clearTheme();
+    setThemeStatus("idle");
     // Switch: resolve from cache (no ping for seen chats); applyCurrent then runs
     // on each render mutation below, so a cached theme paints as soon as the pane
     // exists — no 250ms debounce, no waiting on the poll.
@@ -718,7 +626,7 @@ let lastThemeMsgRefresh = 0;
 let lastApplyTick = 0;
 function onMutation(mutations) {
   // Detect chat switches immediately (guarded by URL change — no debounce).
-  if (parseThreadIdFromPath() !== currentUrlId) handleNavigation();
+  if (displayedThreadId() !== currentUrlId) handleNavigation();
   // Paint from the in-memory cache as soon as the new pane renders, and restore
   // styling if IG re-rendered over it. Sync + network-free; throttled lightly.
   const now = Date.now();
@@ -774,11 +682,11 @@ export function initDMThemeDebug() {
     // Light keep-alive: re-apply if IG re-rendered the pane. Uses the cache, so it
     // only touches the network when a chat's cached theme has gone stale (TTL).
     pollTimer = setInterval(() => {
-      if (parseThreadIdFromPath()) refresh(false, false);
+      if (displayedThreadId()) refresh(false, false);
     }, POLL_MS);
   }
   window.addEventListener("focus", () => {
-    if (parseThreadIdFromPath()) refresh(false, false);
+    if (displayedThreadId()) refresh(false, false);
   });
   console.log("[Instafn DM-bg] active — theme (mode-aware) applied to bubbles, background & reactions.");
 }

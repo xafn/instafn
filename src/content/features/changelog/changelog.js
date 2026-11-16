@@ -28,6 +28,58 @@
  */
 export const CHANGELOG = [
   {
+    version: "1.2",
+    date: "2026-11-16",
+    title:
+      "Hey everyone, thank you for using my extension! This update brings some new features and fixes, hope you enjoy!",
+    changes: [
+      {
+        type: "new",
+        text: '<span class="instafn-changelog-feature">Quick Send:</span> hold a post or reel’s share button and drag to a person or group to send it! Release anywhere else to cancel.',
+      },
+      {
+        type: "new",
+        text: '<span class="instafn-changelog-feature">Follow Analyzer History:</span> look back at your past scans and see new and lost followers, plus who you followed or unfollowed since your last scan.',
+      },
+      {
+        type: "new",
+        text: '<span class="instafn-changelog-feature">Log Deleted Photos:</span> the message logger can now save deleted DM photos! Turn it on under Message Logger in settings. Photos stay on your device.',
+      },
+      {
+        type: "improved",
+        text: '<span class="instafn-changelog-feature">Follow Analyzer:</span> the modals have been polished, you can now search through the lists, and follow or unfollow people directly from your results.',
+      },
+      {
+        type: "improved",
+        text: '<span class="instafn-changelog-feature">Media Downloader:</span> improved how download buttons are added across posts, reels, stories, and chats.',
+      },
+      {
+        type: "fixed",
+        text: '<span class="instafn-changelog-feature">Native DM Themes:</span> themes are working again!',
+      },
+      {
+        type: "fixed",
+        text: '<span class="instafn-changelog-feature">Universal Video Scrubber:</span> the video scrubber has been fixed.',
+      },
+      {
+        type: "fixed",
+        text: '<span class="instafn-changelog-feature">Follow Analyzer:</span> fetching followers and following works again with Instagram’s latest API.',
+      },
+      {
+        type: "fixed",
+        text: '<span class="instafn-changelog-feature">Confirm Likes:</span> confirming a comment like on a reel no longer closes the comments modal.',
+      },
+      {
+        type: "fixed",
+        text: '<span class="instafn-changelog-feature">Drag Carousel Dots to Scrub:</span> updated to work with Instagram’s newer carousel layout.',
+      },
+      {
+        type: "removed",
+        text: '<span class="instafn-changelog-feature">Disable Explore Tab</span> has been removed.',
+      },
+    ],
+  },
+  {
     version: "1.1",
     date: "2026-06-24",
     title:

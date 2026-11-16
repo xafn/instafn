@@ -2,12 +2,13 @@
  * Story / highlight download button.
  *
  * Injected like the "Mark as seen" button: scope to the story reply bar (the row
- * with the Like + Send buttons), clone the *bare Send button* and drop the clone
- * in right before Send. Cloning only the send button (not the whole row-item)
- * matters — the row-item is the [Like][Send] cluster, and cloning that left an
- * intact Send icon inside our copy, which the next scan re-matched and re-cloned
- * (runaway duplicate buttons). A bare clone has its single icon fully swapped to
- * the download glyph and every aria-label rewritten, so nothing re-matches it.
+ * with the Like + Send buttons), clone the *bare anchor button* — Send when it
+ * exists, otherwise Like — and drop the clone in beside it. Cloning only the
+ * button (not the whole row-item) matters — the row-item is the [Like][Send]
+ * cluster, and cloning that left an intact Send icon inside our copy, which the
+ * next scan re-matched and re-cloned (runaway duplicate buttons). A bare clone
+ * has its single icon fully swapped to the download glyph and every aria-label
+ * rewritten, so nothing re-matches it.
  *
  * Only one story is ever open, so we keep exactly one button document-wide and
  * resolve the media id from the /stories/.../<id>/ URL at CLICK time — which also
@@ -19,12 +20,16 @@ import { resolveMediaById } from "./ig-api.js";
 import { resolveVisibleStory } from "./story-source.js";
 import { runDownload } from "./downloader.js";
 import {
+  buildDownloadClone,
+  findLikeButton,
   findSendButton,
-  injectDownloadBeforeSend,
   ITEM_CLASS,
 } from "./inject-common.js";
 
 const STORY_SELECTOR = `.${ITEM_CLASS}[data-dl-surface="story"]`;
+// Any download button in the story bar that isn't ours — see the cleanup in
+// injectStoryButton.
+const FOREIGN_SELECTOR = `.${ITEM_CLASS}:not([data-dl-surface="story"])`;
 
 // Last numeric segment of a /stories/... path — the media id for regular
 // stories. Often absent on the FIRST story of a tray (the URL is just
@@ -72,21 +77,35 @@ function storyViewer() {
   );
 }
 
+// The control we clone and sit next to. Send/Direct is the ideal neighbour, but
+// plenty of stories ship without it — sharing disabled, close-friends stories,
+// certain music/sticker overlays — and gating on Send alone meant those stories
+// got no download button at all. Like is always rendered, so it's the fallback
+// anchor (and the same one story-blocking's "mark as seen" button relies on).
+function findStoryAnchor(scope) {
+  const send = findSendButton(scope);
+  if (send) return { btn: send, before: true };
+  const like = findLikeButton(scope);
+  // Sit AFTER the heart, mirroring the Like → download order we get when Send
+  // exists; before it would wedge us between "mark as seen" and Like.
+  return like ? { btn: like, before: false } : null;
+}
+
 // Where to anchor the button. Prefer the reply bar: climb from the viewer's
 // reply textarea (language-agnostic — the story viewer has only the one) to the
-// nearest ancestor that also holds the Send/Direct button. Fall back to the
-// viewer itself when there's no reply box but it carries a Send/Share control.
+// nearest ancestor that also holds an action button. Fall back to the viewer
+// itself when there's no reply box but it carries the actions.
 function findReplyBar() {
   const viewer = storyViewer();
   const reply = (viewer || document).querySelector("textarea");
   if (reply) {
     let node = reply;
     for (let i = 0; i < 8 && node; i++) {
-      if (findSendButton(node)) return node;
+      if (findStoryAnchor(node)) return node;
       node = node.parentElement;
     }
   }
-  return viewer && findSendButton(viewer) ? viewer : null;
+  return viewer && findStoryAnchor(viewer) ? viewer : null;
 }
 
 export function injectStoryButton() {
@@ -96,8 +115,14 @@ export function injectStoryButton() {
   }
 
   const bar = findReplyBar();
-  const sendBtn = bar ? findSendButton(bar) : null;
-  if (!sendBtn) return; // no anchor on this story (e.g. own story without share)
+  const anchor = bar ? findStoryAnchor(bar) : null;
+  if (!anchor) return; // action bar not rendered yet
+
+  // Belt-and-braces against a post-surfaced button landing here (inject-posts
+  // now skips story surfaces, but it runs first in the scan and IG can mount
+  // the viewer before the URL flips): never let a foreign download button sit
+  // in the story bar.
+  bar.querySelectorAll(FOREIGN_SELECTOR).forEach((el) => el.remove());
 
   // Self-heal across navigation: IG re-renders the reply bar per story, so a
   // single persistent button goes stale (this is why a "keep the first one"
@@ -108,12 +133,17 @@ export function injectStoryButton() {
   if (existing && bar.contains(existing)) return;
   removeStoryButton();
 
-  // No `row` arg → clone the bare Send button (single icon, fully relabeled).
-  injectDownloadBeforeSend(sendBtn, {
+  // Clone the bare anchor button (single icon, fully relabeled) and drop it into
+  // that button's own parent, so it inherits the row's box model 1:1.
+  const { btn, before } = anchor;
+  const parent = btn.parentNode;
+  if (!parent) return;
+  const item = buildDownloadClone(btn, {
     label: "Download story",
     surface: "story",
     onClick: () => runDownload(resolveStory, "story"),
   });
+  parent.insertBefore(item, before ? btn : btn.nextSibling);
 }
 
 export function removeStoryButton() {

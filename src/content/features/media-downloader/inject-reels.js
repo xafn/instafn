@@ -3,16 +3,16 @@
  *
  * Same clone-the-send-button approach as posts: we locate the reel's action rail
  * (the ancestor of the Like button that also holds the Share button), clone the
- * Share button, and insert the clone right before it. Cloning a count-less rail
- * item (Share) means our button matches Share/Save/More exactly and never
- * disturbs the Like/Comment/Repost counts.
+ * Share button, and insert a separate rail item after it. Share can have a count
+ * alongside its button, so copy only the wrappers leading to the button.
  */
 
 import { extractShortcode, resolveByShortcode } from "./ig-api.js";
 import { runDownload } from "./downloader.js";
 import {
   findSendButton,
-  injectDownloadBeforeSend,
+  buildDownloadClone,
+  rowItem,
   ITEM_CLASS,
   SEND_SELECTOR,
 } from "./inject-common.js";
@@ -76,14 +76,20 @@ function onReelSurface() {
 }
 
 function injectForLike(likeWrap) {
-  if (!likeWrap || likeWrap.getAttribute(FLAG) === "1") return;
+  if (!likeWrap) return;
   // Article-based layouts (feed/permalink) are owned by inject-posts; reels only
   // handles the full-screen player rail, which has no enclosing <article>.
   if (likeWrap.closest("article")) return;
 
   const rail = railContaining(likeWrap);
   if (!rail) return;
-  if (rail.querySelector(`.${ITEM_CLASS}`)) {
+  // A bare section containing this rail can be seen by the post injector before
+  // Instagram finishes navigating to Reels. Replace its misplaced button once
+  // the Reel surface is active, even if an earlier scan flagged the Like button.
+  rail
+    .querySelectorAll(`.${ITEM_CLASS}[data-dl-surface="post"]`)
+    .forEach((item) => item.remove());
+  if (rail.querySelector(`.${ITEM_CLASS}[data-dl-surface="reel"]`)) {
     likeWrap.setAttribute(FLAG, "1");
     return;
   }
@@ -95,10 +101,21 @@ function injectForLike(likeWrap) {
   // the rail's live position so it never binds a stale/neighbouring reel.
   if (!resolveReelShortcode(likeWrap)) return;
 
-  // Clone at rail-item level so the new item gets the rail's gap and lines up
-  // with Share / Save / More (cloning the bare button stuffs it inside Share's
-  // wrapper with no spacing).
-  injectDownloadBeforeSend(sendBtn, rail, {
+  // Preserve the rail item's spacing and any wrappers around the button, but
+  // leave siblings such as Share's count in the original item only.
+  const shareItem = rowItem(rail, sendBtn);
+  const path = [];
+  for (let node = sendBtn; node !== shareItem; node = node.parentElement) {
+    path.unshift(node);
+  }
+  const template = shareItem.cloneNode(shareItem === sendBtn);
+  let parent = template;
+  for (const node of path) {
+    const clone = node.cloneNode(node === sendBtn);
+    parent.appendChild(clone);
+    parent = clone;
+  }
+  const item = buildDownloadClone(template, {
     label: "Download reel",
     surface: "reel",
     onClick: () =>
@@ -107,6 +124,7 @@ function injectForLike(likeWrap) {
         "reel"
       ),
   });
+  shareItem.after(item);
 
   likeWrap.setAttribute(FLAG, "1");
 }

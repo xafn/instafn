@@ -29,6 +29,7 @@ import { injectScript } from "./utils/scriptInjector.js";
 import { watchUrlChanges } from "./utils/domObserver.js";
 import { initVideoScrubber } from "./features/video-scrubber/videoScrubber.js";
 import { initReelSpeedHold } from "./features/reel-speed-hold/index.js";
+import { initQuickSend } from "./features/quick-send/index.js";
 import { initCarouselDotDrag } from "./features/carousel-dot-drag/index.js";
 import { injectProfilePicPopupOverlay } from "./features/profile-pic-popup/index.js";
 import { initHideRecentSearches } from "./features/search-cleaner/index.js";
@@ -44,7 +45,10 @@ import { initManualStorySeenButton } from "./features/story-blocking/manualSeenB
 import { initExactTimeDisplay } from "./features/exact-time-display/index.js";
 import { initMessageEditShortcut } from "./features/message-edit-shortcut/index.js";
 import { initMessageDoubleTapLike } from "./features/message-double-tap-like/index.js";
-import { initMessageLogger } from "./features/message-logger/index.js";
+import {
+  initMessageLogger,
+  setMediaLoggingEnabled,
+} from "./features/message-logger/index.js";
 import { setupMessageViewer } from "./features/message-logger/message-viewer.js";
 import { initTypingReceiptBlocker } from "./features/typing-receipt-blocker/index.js";
 import {
@@ -82,13 +86,16 @@ injectScript("content/features/message-logger/socket-sniffer.js");
 // is off.
 injectScript("content/features/media-downloader/voice-sniffer.js");
 
-// Initialize user info cache
+// Capture the share-sheet query early, before Instagram requests suggestions.
+chrome.storage.sync.get({ enableQuickSend: true }, (settings) => {
+  initQuickSend(settings.enableQuickSend);
+});
+
 window.userInfoCache = new Map();
 
 // Initialize global Instafn object immediately (before DOMContentLoaded)
 window.Instafn = window.Instafn || {};
 
-// Expose getCurrentUser for message logger
 window.Instafn.getCurrentUser = async () => {
   const me = await getMeCached();
   return me ? { username: me.username, userId: me.userId } : null;
@@ -101,7 +108,6 @@ window.Instafn.enableDMDebug = function() {
   );
 };
 
-// Wait until the DOM is ready for other features
 document.addEventListener("DOMContentLoaded", () => {
   // Show the "What's New" changelog if the extension just updated. Always runs
   // (not gated on a feature toggle) so users see release notes after an update.
@@ -111,7 +117,6 @@ document.addEventListener("DOMContentLoaded", () => {
     console.error("Instafn: Error initializing changelog:", err);
   }
 
-  // Load user settings
   chrome.storage.sync.get(
     {
       blockStorySeen: false,
@@ -127,13 +132,13 @@ document.addEventListener("DOMContentLoaded", () => {
       enableVideoScrubber: false,
       enableReelSpeedHold: true,
       enableCarouselDotDrag: false,
+      enableQuickSend: true,
       enableProfilePicPopup: false,
       enableHighlightPopup: false,
       enableProfileFollowIndicator: false,
       blockTypingReceipts: false,
       hideRecentSearches: false,
       disableTabSearch: false,
-      disableTabExplore: false,
       disableTabReels: false,
       disableTabMessages: false,
       disableTabNotifications: false,
@@ -143,6 +148,7 @@ document.addEventListener("DOMContentLoaded", () => {
       enableMessageReplyShortcut: false,
       enableMessageDoubleTapLike: false,
       enableMessageLogger: false,
+      logDeletedMedia: false,
       enableDMBackground: false,
       showExactTime: false,
       timeFormat: "{M}/{D}/{YY}, {h}:{mm} {A}",
@@ -163,35 +169,27 @@ document.addEventListener("DOMContentLoaded", () => {
       if (settings.blockTypingReceipts) initTypingReceiptBlocker(true);
       if (settings.enableManualMarkAsSeen) initManualStorySeenButton(true);
 
-      // Initialize video scrubber
       initVideoScrubber(settings.enableVideoScrubber);
-      // Initialize reel 2× hold-to-fast-forward
       initReelSpeedHold(settings.enableReelSpeedHold);
-      // Initialize carousel dot drag-to-scrub
       initCarouselDotDrag(settings.enableCarouselDotDrag);
-      // Enable profile pic popup and highlight popup
+      initQuickSend(settings.enableQuickSend);
       injectProfilePicPopupOverlay(
         settings.enableProfilePicPopup,
         settings.enableHighlightPopup
       );
 
-      // Hide recent searches in the search overlay if enabled
       initHideRecentSearches(settings.hideRecentSearches);
 
       // (Home sidebar declutter — suggestions, footer, full sidebar — is
       // initialized early, before DOMContentLoaded, to avoid any flash.)
 
-      // Initialize tab disabler
       initTabDisabler(settings);
 
-      // Initialize DM background. Reads the chat's theme straight from the
-      // rendered sent-message bubbles (no sniffers needed) and paints it as a
-      // subtle background behind the conversation.
+      // Load the native chat theme through Instagram's web GraphQL query.
       if (settings.enableDMBackground) {
         initDMThemeDebug();
       }
 
-      // Initialize exact time display
       initExactTimeDisplay(
         settings.showExactTime,
         settings.timeFormat || "{M}/{D}/{YY}, {h}:{mm} {A}"
@@ -205,23 +203,19 @@ document.addEventListener("DOMContentLoaded", () => {
         initMessageEditShortcut();
       }
 
-      // Initialize message double-tap to like
       if (settings.enableMessageDoubleTapLike) {
         initMessageDoubleTapLike();
       }
 
-      // Initialize message logger
       if (settings.enableMessageLogger) {
-        initMessageLogger();
+        initMessageLogger({ logDeletedMedia: settings.logDeletedMedia });
         setupMessageViewer();
       }
 
-      // Initialize profile follow indicator
       if (settings.enableProfileFollowIndicator) {
         initProfileFollowIndicator();
       }
 
-      // Initialize call timer
       if (settings.enableCallTimer) {
         try {
           initCallTimer(true);
@@ -270,7 +264,6 @@ document.addEventListener("DOMContentLoaded", () => {
   );
 });
 
-// Initialize branding (always enabled)
 initBranding();
 
 // Inject story blocking script only if feature is enabled
@@ -325,7 +318,6 @@ chrome.storage.sync.get({ blockTypingReceipts: false }, (settings) => {
   }
 });
 
-// Message logger initialization is done in DOMContentLoaded based on settings
 
 // Initialize follow analyzer early to prevent flash (before DOMContentLoaded)
 // Only initialize if enabled
@@ -344,13 +336,10 @@ chrome.storage.sync.get({ enableProfileFollowIndicator: false }, (settings) => {
   }
 });
 
-// Message logger initialization is done in DOMContentLoaded based on settings
 
-// Initialize tab disabler early to prevent flash (before DOMContentLoaded)
 chrome.storage.sync.get(
   {
     disableTabSearch: false,
-    disableTabExplore: false,
     disableTabReels: false,
     disableTabMessages: false,
     disableTabNotifications: false,
@@ -436,7 +425,6 @@ watchUrlChanges(() => {
   }
 });
 
-// Initial check
 checkAndInjectScanButton();
 
 // Set up DOM observer to watch for button container changes (similar to profile
@@ -455,6 +443,9 @@ chrome.storage.sync.get({ activateFollowAnalyzer: false }, (settings) => {
 
 // Listen for storage changes to update video scrubber and search cleaner
 chrome.storage.onChanged.addListener((changes, namespace) => {
+  if (namespace === "sync" && changes.enableQuickSend) {
+    initQuickSend(changes.enableQuickSend.newValue ?? true);
+  }
   if (namespace === "sync" && changes.enableVideoScrubber) {
     initVideoScrubber(changes.enableVideoScrubber.newValue);
   }
@@ -509,7 +500,6 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === "sync" && changes.blockTypingReceipts) {
     initTypingReceiptBlocker(changes.blockTypingReceipts.newValue);
   }
-  // Handle follow analyzer settings changes
   if (namespace === "sync" && changes.activateFollowAnalyzer) {
     setScanButtonEnabled(changes.activateFollowAnalyzer.newValue);
     if (changes.activateFollowAnalyzer.newValue) {
@@ -519,7 +509,6 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
       setTimeout(() => injectScanButton(), 3000);
     }
   }
-  // Handle exact time display settings changes
   if (namespace === "sync" && (changes.showExactTime || changes.timeFormat)) {
     chrome.storage.sync.get(
       { showExactTime: true, timeFormat: "{M}/{D}/{YY}, {h}:{mm} {A}" },
@@ -550,7 +539,6 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
       }
     );
   }
-  // Handle profile grid column count changes
   if (namespace === "sync" && changes.profileGridColumns) {
     try {
       initProfileGridColumns(changes.profileGridColumns.newValue);
@@ -571,11 +559,9 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
       });
     }
   }
-  // Handle tab disabler settings changes
   if (namespace === "sync") {
     const tabDisablerKeys = [
       "disableTabSearch",
-      "disableTabExplore",
       "disableTabReels",
       "disableTabMessages",
       "disableTabNotifications",
@@ -586,7 +572,6 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
       chrome.storage.sync.get(
         {
           disableTabSearch: false,
-          disableTabExplore: false,
           disableTabReels: false,
           disableTabMessages: false,
           disableTabNotifications: false,
@@ -599,23 +584,29 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
         }
       );
     }
-    // Handle message logger settings changes
     if (changes.enableMessageLogger) {
       if (changes.enableMessageLogger.newValue) {
-        // Inject scripts if enabling
         injectScript("content/features/message-logger/socket-sniffer.js");
         injectScript("content/features/message-logger/graphql-sniffer.js");
-        initMessageLogger();
-        setupMessageViewer();
+        chrome.storage.sync.get({ logDeletedMedia: false }, (s) => {
+          initMessageLogger({ logDeletedMedia: s.logDeletedMedia });
+          setupMessageViewer();
+        });
+      } else {
+        // Logger off means media logging is off too — drop the stored images
+        // rather than leaving them on disk for a disabled feature.
+        setMediaLoggingEnabled(false);
       }
     }
-    // Handle profile follow indicator settings changes
+    // Media logging can be toggled on its own while the logger stays on.
+    if (changes.logDeletedMedia) {
+      setMediaLoggingEnabled(changes.logDeletedMedia.newValue);
+    }
     if (changes.enableProfileFollowIndicator) {
       if (changes.enableProfileFollowIndicator.newValue) {
         initProfileFollowIndicator();
       }
     }
-    // Handle call timer settings changes
     if (changes.enableCallTimer) {
       try {
         initCallTimer(changes.enableCallTimer.newValue);

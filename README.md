@@ -18,10 +18,9 @@ Instafn is a browser extension that modifies the Instagram website to improve yo
 
 ### 👤 Profile Features
 - **Follow Status Indicator**: Displays whether a user follows you on their profile page.
-- **Profile Comments**: Adds a comment section to profile pages (visible to other extension users).
 - **Profile Picture Popup**: Long press a profile picture to see an enlarged view.
 - **Highlight Popup**: Long press a highlight to see an enlarged view.
-- **Follow Analyzer**: Analyze followers and following lists to track unfollows and users who don't follow back.
+- **Follow Analyzer**: Analyze followers and following lists to track unfollows and users who don't follow back. View past scans, search results, and follow or unfollow users directly.
 
 ### ☑️ Action Confirmations
 Prevent accidental actions by requiring confirmation for:
@@ -39,17 +38,20 @@ Prevent accidental actions by requiring confirmation for:
 - **Block Typing Receipts**: Blocks typing receipts from being sent in messages.
 
 ### 🎥 Video & Media
+- **Quick Send**: Hold a post or reel’s share button and drag to a person or group to send it.
 - **Universal Video Scrubber**: Adds video controls (scrubber, time, duration) to all videos including reels, stories, and feed posts.
+- **Media Downloader**: Download posts, reels, stories, profile pictures, voice notes, and DM media.
 
 ### 💬 Messages
 - **Double-Tap to Like**: Double tap a message to like it.
 - **Quick Reply**: Shortcut (Ctrl/Cmd + Up) to reply to the last message.
 - **Quick Edit**: Shortcut (Ctrl/Cmd + Shift + Up) to edit your last message.
-- **Message Logger**: Logs deleted messages locally so you can still read them.
+- **Message Logger**: Logs deleted messages locally so you can still read them, with an option to save deleted photos.
+- **Native DM Themes**: Displays your chat themes on Instagram web.
 
 ### 🖱️ Navigation
 - Hide Recent Searches
-- Disable specific tabs: Search, Explore, Reels, Messages, Notifications, Create, Also from Meta.
+- Disable specific tabs: Search, Reels, Messages, Notifications, Create, Also from Meta.
 
 ### 🖥️ Display
 - **Call Timer**: Shows elapsed time during calls.

@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Instafn",
     "author": "afn",
-    "version": "1.1",
+    "version": "1.2",
     "description": "Extend your Instagram web experience with useful features",
     "icons": {
         "16": "icons/icon.png",
@@ -48,7 +48,11 @@
         {
             "resources": [
                 "content/features/story-blocking/storyblocking.js",
+                "content/features/quick-send/bridge.js",
+                "content/features/dm-theme-debug/bridge.js",
+                "content/features/quick-send/quick-send.css",
                 "content/features/follow-analyzer/follow-analyzer.css",
+                "content/features/follow-analyzer/friendship-bridge.js",
                 "content/features/video-scrubber/videoScrubber.css",
                 "content/features/profile-pic-popup/profilePicPopup.css",
                 "content/features/branding/branding.css",

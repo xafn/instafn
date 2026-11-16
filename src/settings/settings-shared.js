@@ -25,6 +25,7 @@
     confirmStoryReplies: false,
     activateFollowAnalyzer: false,
     enableVideoScrubber: false,
+    enableQuickSend: true,
     enableReelSpeedHold: true,
     enableCarouselDotDrag: false,
     enableProfilePicPopup: false,
@@ -38,7 +39,6 @@
     hideStoriesTray: false,
     hideNotesTray: false,
     disableTabSearch: false,
-    disableTabExplore: false,
     disableTabReels: false,
     disableTabMessages: false,
     disableTabNotifications: false,
@@ -48,6 +48,7 @@
     enableMessageReplyShortcut: false,
     enableMessageDoubleTapLike: false,
     enableMessageLogger: false,
+    logDeletedMedia: false,
     enableDMBackground: false,
     showExactTime: false,
     timeFormat: "{M}/{D}/{YY}, {h}:{mm} {A}",
@@ -82,6 +83,12 @@
         "This tweak pings Instagram's private servers to fetch theme information. While this is low-risk, your account may get rate-limited. Turn this on?",
       confirmText: "Turn on",
     },
+    logDeletedMedia: {
+      title: "Log deleted photos?",
+      message:
+        "Photos sent in your DMs will be copied to this device so they can still be shown after they're unsent. They stay on your computer and are never uploaded, but they are real image files sitting on disk — anyone with access to this browser profile can open the log and see them. Only the 5 most recent photos are held at a time, plus any that actually get deleted. Turn this on?",
+      confirmText: "Turn on",
+    },
     activateFollowAnalyzer: {
       title: "Enable the Follow Analyzer?",
       message:
@@ -100,6 +107,14 @@
       container: "nestedStorySeen",
     },
     { parent: "enableMediaDownloader", container: "nestedMediaDownloader" },
+    // Media logging is meaningless without the logger, and it writes image
+    // files — so unlike the media sub-toggles it's forced back OFF when its
+    // parent goes off, rather than quietly retaining its value.
+    {
+      parent: "enableMessageLogger",
+      container: "nestedMessageLogger",
+      offChildren: ["logDeletedMedia"],
+    },
     { parent: "showExactTime", container: "nestedTimeFormat" },
     { parent: "enablePostHoverInfo", container: "nestedPostHoverDateFormat" },
     // Inverted: removing the whole right column already hides the suggestions

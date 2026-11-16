@@ -1,3 +1,14 @@
+import { handleFollowHistory } from "./follow-history.js";
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== "INSTAFN_FOLLOW_HISTORY" || sender.id !== chrome.runtime.id) return;
+  handleFollowHistory(message).then(
+    data => sendResponse({ ok: true, data }),
+    error => sendResponse({ ok: false, error: error.message })
+  );
+  return true;
+});
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   const defaults = {
     blockStorySeen: false,
@@ -11,13 +22,13 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     confirmStoryReplies: false,
     activateFollowAnalyzer: false,
     enableVideoScrubber: false,
+    enableQuickSend: true,
     enableProfilePicPopup: false,
     enableHighlightPopup: false,
     enableProfileFollowIndicator: false,
     blockTypingReceipts: false,
     hideRecentSearches: false,
     disableTabSearch: false,
-    disableTabExplore: false,
     disableTabReels: false,
     disableTabMessages: false,
     disableTabNotifications: false,
@@ -116,6 +127,84 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   } catch (err) {
     sendResponse({ ok: false, error: String(err) });
   }
+
+  // Keep the message channel open for the async sendResponse above.
+  return true;
+});
+
+// ---------------------------------------------------------------------------
+// Message Logger media bridge.
+//
+// Same cross-origin problem as the downloader, different destination: the
+// logger needs the image BYTES in the page (to keep in IndexedDB), not a file
+// on disk, so chrome.downloads is no use here. A page-context fetch of an
+// fbcdn url hits CORS; a fetch from here doesn't, because the manifest grants
+// host permissions for cdninstagram / fbcdn / fbsbx.
+//
+// Bytes come back as a data: url. runtime messaging serializes as JSON, so an
+// ArrayBuffer or Blob wouldn't survive the trip — base64 costs ~33% on a
+// transient message, which is cheaper than the alternatives.
+// ---------------------------------------------------------------------------
+
+// Hard ceiling on what we'll pull. Chat photos land far under this; the cap is
+// here so a mis-detected video url can't drag megabytes through the message
+// channel and into IndexedDB.
+const MEDIA_FETCH_MAX_BYTES = 8 * 1024 * 1024;
+
+// btoa() on a whole image blows the argument limit via String.fromCharCode's
+// spread, so encode in chunks.
+function bytesToBase64(bytes) {
+  const CHUNK = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || message.type !== "INSTAFN_FETCH_MEDIA") return;
+
+  (async () => {
+    try {
+      // force-cache so a copy already in the HTTP cache is reused instead of
+      // hitting the CDN again. This path is a fallback either way — the logger
+      // normally reads the bytes straight off the rendered image.
+      const res = await fetch(message.url, {
+        credentials: "omit",
+        cache: "force-cache",
+      });
+      if (!res.ok) {
+        sendResponse({ ok: false, error: `http ${res.status}` });
+        return;
+      }
+
+      // Trust the header when it's there so an oversized asset is rejected
+      // before we buffer it, but keep the post-read check for chunked
+      // responses that don't declare a length.
+      const declared = parseInt(res.headers.get("content-length") || "", 10);
+      if (!isNaN(declared) && declared > MEDIA_FETCH_MAX_BYTES) {
+        sendResponse({ ok: false, error: "too large" });
+        return;
+      }
+
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength > MEDIA_FETCH_MAX_BYTES) {
+        sendResponse({ ok: false, error: "too large" });
+        return;
+      }
+
+      const mime = (res.headers.get("content-type") || "image/jpeg").split(";")[0];
+      sendResponse({
+        ok: true,
+        dataUrl: `data:${mime};base64,${bytesToBase64(new Uint8Array(buf))}`,
+        mime,
+        bytes: buf.byteLength,
+      });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
+  })();
 
   // Keep the message channel open for the async sendResponse above.
   return true;

@@ -6,6 +6,13 @@
  */
 
 import { resolveThreadDisplayName } from "./thread-name.js";
+import { extractMedia, captureMedia } from "./media-capture.js";
+import { pinMedia, deleteMedia, clearAllMedia } from "./media-store.js";
+
+// Media logging is a separate opt-in under the logger (settings key
+// `logDeletedMedia`). While it's off nothing is fetched or written to
+// IndexedDB — text logging behaves exactly as it did before.
+let mediaLoggingEnabled = false;
 
 // Store messages by message_id
 const messageStore = new Map();
@@ -264,6 +271,11 @@ function processMessage(parsedData, url) {
             // header reflects whatever conversation is open, not the thread this
             // WebSocket event belongs to.
 
+            // Any image this message carries. Cheap and always recorded (a few
+            // hundred bytes) — the bytes themselves are a separate decision
+            // below, because those are what cost bandwidth and disk.
+            const media = mediaLoggingEnabled ? extractMedia(message) : null;
+
             // Store the message with its content (store as much info as possible)
             messageStore.set(messageId, {
               id: messageId,
@@ -274,6 +286,7 @@ function processMessage(parsedData, url) {
               contentType: message.content_type,
               offlineThreadingId: message.offline_threading_id,
               threadFbid: message.thread_fbid,
+              media: media || undefined,
               source: "websocket",
               storedAt: Date.now(),
               // Store full message object for reference
@@ -281,6 +294,16 @@ function processMessage(parsedData, url) {
             });
             // Persist so an unsend after a reload can still be matched.
             scheduleSaveMessageStore();
+
+            // Speculatively copy the bytes into the rolling capture window. We
+            // can't know which message is about to be unsent, and by the time
+            // we do the url may be expired — so it has to happen now, for
+            // everything, bounded by the window rather than by prediction.
+            // Cross-origin images often taint the canvas, so fall back to the
+            // extension's CDN bridge while the signed URL is still valid.
+            if (media) {
+              captureMedia(messageId, media, false, true);
+            }
 
             // Only log if there's actual text content
             if (text) {
@@ -366,11 +389,41 @@ function processMessage(parsedData, url) {
                 `[Instafn Message Logger] 📌 Resolved thread name: "${threadName}" for threadId: ${threadId}`
               );
 
+              // A media message usually has no text at all, so "(no text)"
+              // would be all the log showed. Name what it was instead — the
+              // viewer renders the thumbnail underneath.
+              const media = deletedMessage.media;
+              let displayText = deletedMessage.text;
+              if (!displayText) {
+                displayText = media
+                  ? media.kind === "video"
+                    ? "(video)"
+                    : "(photo)"
+                  : "(no text)";
+              }
+
+              // The capture was speculative until this moment. Now that the
+              // message is actually gone, its bytes are the log entry — promote
+              // them out of the rolling window so later photos can't evict them.
+              if (mediaLoggingEnabled && media) {
+                pinMedia(messageId).then((held) => {
+                  // No DOM copy was ever taken (the thread was never opened, or
+                  // the canvas was tainted). This is the one place a request is
+                  // worth making — a single one, for a message we know is gone.
+                  // It often still resolves, since an unsend unlinks the media
+                  // from the thread rather than purging it from the CDN.
+                  if (!held) captureMedia(messageId, media, true, true);
+                });
+              }
+
               // Store immediately - only store originalSender, not deletedBy
               // deletedBy will be computed on-the-fly when displaying from originalSender
               const deletedMsg = {
                 id: messageId,
-                text: deletedMessage.text || "(no text)",
+                text: displayText,
+                // The viewer only needs the kind. Signed CDN URLs are long and
+                // are no longer needed once capture has started.
+                media: media ? { kind: media.kind } : undefined,
                 timestamp: deletedMessage.timestamp,
                 deletedAt: Date.now(),
                 threadName: threadName,
@@ -821,6 +874,7 @@ function setupWsHook() {
 // Process GraphQL messages from initial DM load
 function processGraphQLMessages(data) {
   let storedCount = 0;
+  let mediaCaptures = 0;
 
   try {
     console.log("[Instafn Message Logger]  Processing GraphQL data...");
@@ -1166,16 +1220,19 @@ function processGraphQLMessages(data) {
           text = text.substring(colonIndex + 2);
         }
 
-        // Skip non-text messages (attachments, reactions, etc.)
+        const media = mediaLoggingEnabled ? extractMedia(message) : null;
+
+        // Keep photo messages even when Instagram supplies only an attachment
+        // placeholder instead of text.
         if (
-          !text ||
+          !media && (!text ||
           text.includes("sent an attachment") ||
           text.includes("sent a photo") ||
           text.includes("sent a voice message") ||
           text.includes("Liked a message") ||
           text.includes("Reacted") ||
           text.includes("started a video chat") ||
-          text.includes("missed a video chat")
+          text.includes("missed a video chat"))
         ) {
           console.log(
             `[Instafn Message Logger]  Skipping non-text message: "${originalText}"`
@@ -1192,11 +1249,12 @@ function processGraphQLMessages(data) {
         if (!messageStore.has(messageId)) {
           messageStore.set(messageId, {
             id: messageId,
-            text: text,
+            text: media && (!text || /sent (an attachment|a photo)/i.test(text)) ? "" : text,
             timestamp: message.timestamp_ms,
             sender: message.sender_fbid,
             thread: messageThreadFbid,
-            contentType: "TEXT",
+            contentType: media ? "MEDIA" : "TEXT",
+            media: media || undefined,
             source: "graphql",
             storedAt: Date.now(),
             threadFbid: message.thread_fbid || messageThreadFbid,
@@ -1204,6 +1262,10 @@ function processGraphQLMessages(data) {
             raw: message,
           });
           storedCount++;
+          if (media && mediaCaptures < 5) {
+            mediaCaptures++;
+            captureMedia(messageId, media, false, true);
+          }
           console.log(
             `[Instafn Message Logger] 💾 Stored message [${messageId}]: "${text}"`
           );
@@ -1278,13 +1340,6 @@ function extractJSONFromJS(jsCode) {
   }
 
   return null;
-}
-
-// GraphQL interceptor is now handled by the injected graphql-sniffer.js script
-// This function is kept for compatibility but does nothing
-function setupGraphQLInterceptor() {
-  // GraphQL interception is now done in the page context via graphql-sniffer.js
-  // which is injected by syringe.js
 }
 
 // Listen for messages from the injected socket-sniffer and graphql-sniffer scripts
@@ -1403,6 +1458,10 @@ function saveMessageStore() {
         thread: m.thread,
         contentType: m.contentType,
         threadFbid: m.threadFbid,
+        // Only media-bearing entries carry this (most messages are text), so
+        // the extra weight is bounded in practice. It's what lets the on-demand
+        // fallback still work for an unsend that arrives after a reload.
+        media: m.media,
         storedAt: m.storedAt,
       }));
     localStorage.setItem(STORAGE_KEY_MESSAGE_STORE, JSON.stringify(entries));
@@ -1420,6 +1479,7 @@ function saveMessageStore() {
           thread: m.thread,
           contentType: m.contentType,
           threadFbid: m.threadFbid,
+          media: m.media,
           storedAt: m.storedAt,
         }));
       localStorage.setItem(STORAGE_KEY_MESSAGE_STORE, JSON.stringify(entries));
@@ -1456,19 +1516,27 @@ function loadMessageStore() {
 
 // Save deleted messages to localStorage
 function saveDeletedMessages() {
+  const messagesArray = Array.from(deletedMessagesStore.entries()).map(
+    ([id, msg]) => ({
+      ...msg,
+      id,
+      media: msg.media ? { kind: msg.media.kind } : undefined,
+    })
+  );
   try {
-    const messagesArray = Array.from(deletedMessagesStore.entries()).map(
-      ([id, msg]) => ({
-        id,
-        ...msg,
-      })
-    );
     localStorage.setItem(
       STORAGE_KEY_DELETED_MESSAGES,
       JSON.stringify(messagesArray)
     );
   } catch (e) {
-    console.error("[Instafn Message Logger] Error saving deleted messages:", e);
+    // The speculative message index shares localStorage's small quota with
+    // actual log entries. Sacrifice the index before losing a deleted message.
+    try {
+      localStorage.removeItem(STORAGE_KEY_MESSAGE_STORE);
+      localStorage.setItem(STORAGE_KEY_DELETED_MESSAGES, JSON.stringify(messagesArray));
+    } catch (retryError) {
+      console.error("[Instafn Message Logger] Error saving deleted messages:", retryError);
+    }
   }
 }
 
@@ -1812,7 +1880,19 @@ function purgeBadThreadDisplayNames() {
   }
 }
 
-export function initMessageLogger() {
+/**
+ * Turn media logging on or off at runtime. Switching it off stops all capture
+ * and drops what's already stored — leaving image data on disk for a feature
+ * the user just disabled would be the wrong default.
+ */
+export function setMediaLoggingEnabled(enabled) {
+  mediaLoggingEnabled = !!enabled;
+  if (!enabled) clearAllMedia();
+}
+
+export function initMessageLogger(options) {
+  mediaLoggingEnabled = !!options?.logDeletedMedia;
+
   // Load persisted data from localStorage
   loadMessageStore();
   loadDeletedMessages();
@@ -1834,13 +1914,16 @@ export function initMessageLogger() {
   setupPostMessageListener();
 
   // Set up GraphQL interceptor to capture initial messages
-  setupGraphQLInterceptor();
 
   // Expose message store on window for message viewer
   if (!window.Instafn) window.Instafn = {};
   window.Instafn.getMessageStore = getMessageStore;
   window.Instafn.getDeletedMessagesStore = getDeletedMessagesStore;
   window.Instafn.saveDeletedMessages = saveDeletedMessages;
+  // The viewer deletes log entries; the media for a removed entry has to go
+  // with it rather than sitting in IndexedDB unreferenced.
+  window.Instafn.deleteLoggedMedia = deleteMedia;
+  window.Instafn.clearLoggedMedia = clearAllMedia;
 
   // Save sender username map periodically
   setInterval(() => {

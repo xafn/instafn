@@ -1,4 +1,11 @@
-const SCAN_STORAGE_KEY = "instafn_follow_snapshot";
+import { requestScanHistory } from "./history.js";
+export { requestFriendship as updateFriendship } from "./friendship-api.js";
+
+export function getSessionUserId() {
+  // Unlike sessionid, ds_user_id is readable by content scripts. It identifies
+  // the signed-in viewer, regardless of whose profile is currently open.
+  return document.cookie.match(/(?:^|;\s*)ds_user_id=(\d+)(?:;|$)/)?.[1] || "";
+}
 
 export async function fetchUserInfo(username) {
   try {
@@ -21,17 +28,8 @@ export async function fetchUserInfo(username) {
         );
       }
       if (response.status === 404) {
-        return {
-          username,
-          fullName: username,
-          profilePic: null,
-          isPrivate: false,
-          isVerified: false,
-          isFollowed: false,
-          isFollowing: false,
-          id: null,
-          isDeactivated: true,
-        };
+        // An unavailable endpoint is not evidence that an account deactivated.
+        return null;
       }
       throw new Error(`HTTP ${response.status}`);
     }
@@ -44,43 +42,13 @@ export async function fetchUserInfo(username) {
         profilePic: user.profile_pic_url_hd || user.profile_pic_url,
         isPrivate: user.is_private,
         isVerified: user.is_verified,
-        isFollowed: user.followed_by_viewer,
-        isFollowing: user.follows_viewer,
+        isFollowed: user.follows_viewer,
+        isFollowing: user.followed_by_viewer,
         id: user.id || user.pk,
       };
     }
   } catch (_) {}
   return null;
-}
-
-export async function updateFriendship(userId, friendshipAction) {
-  const csrftoken = (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) ||
-    [])[1];
-  const headers = {
-    Accept: "application/json",
-    "Content-Type": "application/x-www-form-urlencoded",
-    "X-Requested-With": "XMLHttpRequest",
-    Referer: "https://www.instagram.com/",
-    "X-IG-App-ID": "936619743392459",
-    "X-ASBD-ID": "129477",
-    "X-IG-WWW-Claim": "0",
-  };
-  if (csrftoken) headers["X-CSRFToken"] = decodeURIComponent(csrftoken);
-
-  const action = friendshipAction ? "create" : "destroy";
-  const actionText = friendshipAction ? "follow" : "unfollow";
-
-  const response = await fetch(
-    `https://www.instagram.com/api/v1/friendships/${action}/${userId}/`,
-    {
-      method: "POST",
-      credentials: "include",
-      headers,
-      body: "target_user_id=" + userId,
-    }
-  );
-  if (!response.ok) throw new Error(`${actionText} failed: ${response.status}`);
-  return response.json();
 }
 
 async function safeFetchJson(url) {
@@ -100,51 +68,68 @@ async function safeFetchJson(url) {
     headers,
   });
   if (!resp.ok) {
-    if (resp.status === 429) {
-      throw new Error(
-        "Rate limited by Instagram (HTTP 429). Please try again in 2-3 hours."
-      );
-    }
-    throw new Error(`HTTP ${resp.status} for ${url}`);
+    const message = resp.status === 429
+      ? "Rate limited by Instagram (HTTP 429). Please wait before trying again."
+      : resp.status === 401 || resp.status === 403
+      ? `Instagram denied access (HTTP ${resp.status}). Open Instagram and check that you are signed in.`
+      : `Instagram request failed (HTTP ${resp.status}).`;
+    throw Object.assign(new Error(message), { status: resp.status });
   }
-  return resp.json();
+  let data;
+  try {
+    data = await resp.json();
+  } catch (_) {
+    throw new Error("Instagram returned an unreadable response. Refresh Instagram and try again.");
+  }
+  if (
+    data?.status === "fail" || data?.status === "failed" ||
+    data?.message === "login_required"
+  ) {
+    const reason = String(data.message || data.error_type || "Request failed");
+    throw Object.assign(new Error(`Instagram: ${reason}`), {
+      stopRetry: true,
+    });
+  }
+  return data;
 }
 
 export async function getCurrentUser() {
-  try {
-    const data = await safeFetchJson(
-      "https://www.instagram.com/api/v1/accounts/edit/web_form_data/"
-    );
-    const username = data?.form_data?.username || data?.user?.username;
-    const userId = String(data?.user?.pk || data?.user?.id || "");
-    if (username && userId) return { username, userId };
-  } catch (_) {}
+  const sessionUserId = getSessionUserId();
+  const endpoints = ["accounts/edit/web_form_data/"];
+  if (sessionUserId) endpoints.push(`users/${sessionUserId}/info/`);
+  endpoints.push("accounts/current_user/");
+  let lastError;
 
-  try {
-    const data = await safeFetchJson(
-      "https://www.instagram.com/api/v1/accounts/current_user/"
-    );
-    const username = data?.user?.username;
-    const userId = String(data?.user?.pk || data?.user?.id || "");
-    if (username && userId) return { username, userId };
-  } catch (_) {}
-
-  try {
-    const path = window.location.pathname;
-    const m = path.match(/^\/([^\/]+)\/?$/);
-    if (m) {
-      const username = m[1];
-      const info = await safeFetchJson(
-        `https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(
-          username
-        )}`
-      );
-      const userId = String(info?.data?.user?.id || "");
-      if (username && userId) return { username, userId };
+  for (const endpoint of endpoints) {
+    try {
+      const data = await safeFetchJson(`https://www.instagram.com/api/v1/${endpoint}`);
+      const user = data?.user;
+      const username = data?.form_data?.username || user?.username;
+      // web_form_data commonly contains only form fields, with no `user`.
+      const responseUserId = String(user?.pk || user?.pk_id || user?.id || "");
+      if (
+        getSessionUserId() !== sessionUserId ||
+        (sessionUserId && responseUserId && responseUserId !== sessionUserId)
+      ) {
+        throw Object.assign(
+          new Error("Your Instagram account changed. Refresh the page and try again."),
+          { stopRetry: true }
+        );
+      }
+      const userId = responseUserId || sessionUserId;
+      if (username && /^\d+$/.test(userId)) return { username, userId };
+    } catch (err) {
+      // Changing endpoints won't fix an authentication failure or rate limit.
+      if (err.stopRetry || [401, 403, 429].includes(err.status)) throw err;
+      lastError = err;
     }
-  } catch (_) {}
+  }
 
-  throw new Error("Instafn: Could not determine current user");
+  // Never infer the viewer from the route: it may be somebody else's profile.
+  throw new Error(
+    "Instafn: Could not determine the signed-in account. Refresh Instagram and make sure you are signed in." +
+      (lastError ? ` ${lastError.message}` : "")
+  );
 }
 
 // Profile sub-tabs that still render the same profile header (and so should
@@ -169,15 +154,21 @@ export function getProfileUsernameFromPath() {
 
 let cachedMe = null;
 let meCacheTime = 0;
+let cachedSessionUserId = null;
 const ME_CACHE_DURATION = 5 * 60 * 1000;
 
 export async function getMeCached() {
   const now = Date.now();
+  const sessionUserId = getSessionUserId();
+  if (cachedSessionUserId !== sessionUserId) cachedMe = null;
   if (cachedMe && now - meCacheTime < ME_CACHE_DURATION) return cachedMe;
   try {
     cachedMe = await getCurrentUser();
+    cachedSessionUserId = sessionUserId;
     meCacheTime = now;
-  } catch (_) {}
+  } catch (_) {
+    cachedMe = null;
+  }
   return cachedMe;
 }
 
@@ -191,6 +182,7 @@ export async function isOwnProfile() {
 
 export async function fetchFriendList(userId, type) {
   const results = [];
+  const seenCursors = new Set();
   let cursor = null;
   let safety = 0;
 
@@ -204,7 +196,10 @@ export async function fetchFriendList(userId, type) {
       userId
     )}/${type}/?${params.toString()}`;
     const data = await safeFetchJson(url);
-    const users = data?.users || data?.profiles || [];
+    const users = data?.users ?? data?.profiles;
+    if (!Array.isArray(users)) {
+      throw new Error(`Instagram did not return a valid ${type} list. Your previous scan has been kept.`);
+    }
 
     for (const u of users) {
       const username = u?.username;
@@ -226,17 +221,10 @@ export async function fetchFriendList(userId, type) {
           : type === "followers";
 
       if (username) {
-        let profilePicBase64 = null;
-        if (profilePicUrl) {
-          try {
-            profilePicBase64 = await convertImageToBase64(profilePicUrl);
-          } catch (err) {}
-        }
         results.push({
           username,
           id: pk,
           profilePicUrl,
-          profilePicBase64,
           fullName,
           isPrivate,
           isVerified,
@@ -246,26 +234,15 @@ export async function fetchFriendList(userId, type) {
       }
     }
 
-    const next = data?.next_max_id || data?.next_max_id || null;
-    if (!next) break;
+    const next = data?.next_max_id;
+    if (!next) return results;
     cursor = String(next);
+    if (seenCursors.has(cursor)) {
+      throw new Error(`Instagram repeated a ${type} page. Your previous scan has been kept.`);
+    }
+    seenCursors.add(cursor);
   }
-  return results;
-}
-
-async function convertImageToBase64(url) {
-  try {
-    const response = await fetch(url);
-    const blob = await response.blob();
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result);
-      reader.onerror = (err) => reject(err);
-      reader.readAsDataURL(blob);
-    });
-  } catch (_) {
-    return null;
-  }
+  throw new Error(`The ${type} scan exceeded the page limit. Your previous scan has been kept.`);
 }
 
 function toSet(arr) {
@@ -293,61 +270,24 @@ export function getProfilePicData(username, cachedData) {
   if (follower) return follower;
   const following = cachedData.following?.find((u) => u.username === username);
   if (following) return following;
-  return null;
+  return cachedData.changedUsers?.find(u => u.username === username) || null;
 }
 
-export async function loadPreviousSnapshot() {
-  try {
-    const me = await getCurrentUser();
-    return await new Promise((resolve) => {
-      try {
-        chrome.storage.local.get([SCAN_STORAGE_KEY], (obj) => {
-          const current = obj?.[SCAN_STORAGE_KEY] || null;
-          chrome.storage.local.get([`${SCAN_STORAGE_KEY}_prev`], (prevObj) => {
-            const previous = prevObj?.[`${SCAN_STORAGE_KEY}_prev`] || null;
-            const filteredCurrent =
-              current && current.username === me.username ? current : null;
-            const filteredPrevious =
-              previous && previous.username === me.username ? previous : null;
-            resolve({ current: filteredCurrent, previous: filteredPrevious });
-          });
-        });
-      } catch (_) {
-        resolve({ current: null, previous: null });
-      }
-    });
-  } catch (_) {
-    return { current: null, previous: null };
-  }
+export async function loadPreviousSnapshot(currentUser = null) {
+  const me = currentUser || await getCurrentUser();
+  return requestScanHistory("latest", me);
 }
 
 export async function saveSnapshot(snapshot) {
-  return new Promise((resolve) => {
-    try {
-      chrome.storage.local.get([SCAN_STORAGE_KEY], (obj) => {
-        const current = obj?.[SCAN_STORAGE_KEY];
-        if (current && current.username === snapshot.username) {
-          chrome.storage.local.set(
-            { [`${SCAN_STORAGE_KEY}_prev`]: current },
-            () => {
-              chrome.storage.local.set({ [SCAN_STORAGE_KEY]: snapshot }, () =>
-                resolve()
-              );
-            }
-          );
-        } else {
-          chrome.storage.local.set({ [SCAN_STORAGE_KEY]: snapshot }, () =>
-            resolve()
-          );
-        }
-      });
-    } catch (_) {
-      resolve();
-    }
-  });
+  return requestScanHistory("save", {
+    username: snapshot.username,
+    userId: snapshot.userId,
+  }, { snapshot });
 }
 
 export async function computeFollowAnalysis() {
+  const startedAt = Date.now();
+  const initialSessionUserId = getSessionUserId();
   const me = await getCurrentUser();
   const [followers, following] = await Promise.all([
     fetchFriendList(me.userId, "followers"),
@@ -373,7 +313,7 @@ export async function computeFollowAnalysis() {
   const youDontFollowBack = setDiff(followerSet, followingSet);
   const mutuals = setInter(followerSet, followingSet);
 
-  const prev = await loadPreviousSnapshot();
+  const prev = await loadPreviousSnapshot(me);
 
   let peopleYouFollowed = [];
   let peopleYouUnfollowed = [];
@@ -392,6 +332,7 @@ export async function computeFollowAnalysis() {
     username: me.username,
     userId: me.userId,
     ts: Date.now(),
+    startedAt,
     followers,
     following,
     peopleYouFollowed,
@@ -399,6 +340,10 @@ export async function computeFollowAnalysis() {
     newFollowers,
     lostFollowers,
   };
+  const sessionUserId = getSessionUserId();
+  if (sessionUserId !== initialSessionUserId || (sessionUserId && sessionUserId !== me.userId)) {
+    throw new Error("Your Instagram account changed during the scan. Please refresh and try again.");
+  }
   await saveSnapshot(snapshot);
 
   return {

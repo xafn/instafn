@@ -31,11 +31,26 @@ function ensureStyles() {
       justify-content: center;
     }
 
+    .instafn-modal-overlay[popover] {
+      margin: 0;
+      padding: 0;
+      border: 0;
+      width: 100%;
+      height: 100%;
+      max-width: none;
+      max-height: none;
+      color: inherit;
+    }
+
+    .instafn-modal-overlay[popover]::backdrop {
+      background: transparent;
+    }
+
     .instafn-modal {
       width: min(600px, 90vw);
       max-height: 85vh;
       background: rgb(var(--ig-elevated-background));
-      border-radius: var(--igds-dialog-border-radius, 12px);
+      border-radius: var(--igds-dialog-border-radius);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -122,6 +137,7 @@ function ensureStyles() {
     }
 
     .instafn-tab {
+      flex-shrink: 0;
       padding: 16px 20px;
       border: none;
       background: transparent;
@@ -141,7 +157,7 @@ function ensureStyles() {
     }
 
     .instafn-tab:hover {
-      background: rgb(var(--ig-highlight-background));
+      background: rgba(var(--ig-hover-overlay, var(--ig-primary-text), 0.1));
     }
 
     .instafn-content {
@@ -227,7 +243,7 @@ function ensureStyles() {
     }
 
     .instafn-item:hover {
-      background: rgb(var(--ig-highlight-background));
+      background: rgba(var(--ig-hover-overlay, var(--ig-primary-text), 0.1));
     }
 
     .instafn-item-left {
@@ -363,18 +379,28 @@ function ensureStyles() {
     }
 
     .instafn-loading-container {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
       text-align: center;
       padding: 40px 20px;
     }
 
     .instafn-loading-spinner {
-      margin-bottom: 20px;
-    }
-
-    .instafn-loading-spinner svg {
       width: 32px;
       height: 32px;
-      margin: 0 auto;
+      margin: 0 auto 20px;
+      border: 3px solid rgb(var(--ig-separator));
+      border-top-color: rgb(var(--ig-primary-text));
+      border-radius: 50%;
+      animation: instafn-spin 0.8s linear infinite;
+    }
+
+    @keyframes instafn-spin {
+      to {
+        transform: rotate(360deg);
+      }
     }
   `;
 
@@ -387,15 +413,44 @@ function ensureStyles() {
  * @param {string} titleText - Modal title
  * @param {Object} options - Options
  * @param {boolean} options.showTabs - Whether to show tabs (default: true)
+ * @param {boolean} options.closeOnBackdrop - Dismiss when the backdrop is clicked (default: true)
+ * @param {boolean} options.closeOnEscape - Dismiss when Escape is pressed (default: true)
+ * @param {Function} options.onClose - Called when the modal is dismissed
+ * @param {HTMLElement} options.container - Parent dialog or page body (default: document.body)
  * @returns {Promise<HTMLElement>} - The overlay element containing the modal
  */
 export async function createModal(titleText, options = {}) {
   ensureStyles();
 
-  const { showTabs = true } = options;
+  const {
+    showTabs = true,
+    closeOnBackdrop = true,
+    closeOnEscape = true,
+    onClose = () => {},
+    container = document.body,
+  } = options;
 
   const overlay = document.createElement("div");
   overlay.className = "instafn-modal-overlay";
+  const nested = container !== document.body;
+  const escapeTarget = nested ? window : document;
+  if (nested) {
+    // Keep confirmation events inside the host dialog, including the click
+    // that removes the overlay before the host's bubble handlers run.
+    for (const type of ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "click", "dblclick"]) {
+      overlay.addEventListener(type, (event) => event.stopPropagation());
+    }
+  }
+  let handleEscape;
+  let closed = false;
+  const closeOverlay = () => {
+    if (closed) return;
+    closed = true;
+    if (handleEscape) escapeTarget.removeEventListener("keydown", handleEscape, true);
+    overlay.remove();
+    onClose();
+  };
+  overlay._close = closeOverlay;
 
   const modal = document.createElement("div");
   modal.className = "instafn-modal";
@@ -418,9 +473,7 @@ export async function createModal(titleText, options = {}) {
     <line fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" x1="21" x2="3" y1="3" y2="21"></line>
     <line fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" x1="21" x2="3" y1="21" y2="3"></line>
   </svg>`;
-  close.addEventListener("click", () => {
-    overlay.remove();
-  });
+  close.addEventListener("click", closeOverlay);
 
   header.appendChild(headerLeft);
   header.appendChild(close);
@@ -440,24 +493,35 @@ export async function createModal(titleText, options = {}) {
   overlay.appendChild(modal);
 
   // Close on backdrop click
-  const backdropClickHandler = (e) => {
-    if (e.target === overlay) {
-      overlay.remove();
-    }
-  };
-  overlay.addEventListener("click", backdropClickHandler);
-  overlay._clickHandler = backdropClickHandler;
+  if (closeOnBackdrop) {
+    const backdropClickHandler = (e) => {
+      if (e.target === overlay) {
+        closeOverlay();
+      }
+    };
+    overlay.addEventListener("click", backdropClickHandler);
+    overlay._clickHandler = backdropClickHandler;
+  }
 
   // Close on Escape key
-  const handleEscape = (e) => {
-    if (e.key === "Escape" && document.body.contains(overlay)) {
-      document.removeEventListener("keydown", handleEscape, true);
-      overlay.remove();
-    }
-  };
-  document.addEventListener("keydown", handleEscape, true);
+  if (closeOnEscape) {
+    handleEscape = (e) => {
+      const overlays = document.querySelectorAll(".instafn-modal-overlay");
+      if (e.key === "Escape" && overlays[overlays.length - 1] === overlay) {
+        e.stopImmediatePropagation();
+        closeOverlay();
+      }
+    };
+    escapeTarget.addEventListener("keydown", handleEscape, true);
+  }
 
-  document.body.appendChild(overlay);
+  container.appendChild(overlay);
+  if (nested && typeof overlay.showPopover === "function") {
+    // The top layer escapes the reel dialog's transforms and clipping while
+    // retaining DOM ancestry for Instagram's outside-click detection.
+    overlay.setAttribute("popover", "manual");
+    overlay.showPopover();
+  }
   return overlay;
 }
 
@@ -468,74 +532,51 @@ export async function createModal(titleText, options = {}) {
  * @param {string} options.message - Message text (default: "Are you sure?")
  * @param {string} options.confirmText - Confirm button text (default: "Confirm")
  * @param {string} options.cancelText - Cancel button text (default: "Cancel")
+ * @param {HTMLElement} options.container - Keep confirmation inside an existing dialog
  * @returns {Promise<boolean>} - Resolves to true if confirmed, false if cancelled
  */
-export function confirmModal({
+export async function confirmModal({
   title = "Confirm",
   message = "Are you sure?",
   confirmText = "Confirm",
   cancelText = "Cancel",
+  container,
 } = {}) {
   ensureStyles();
 
-  return new Promise(async (resolve) => {
-    try {
-      const overlay = await createModal(title, { showTabs: false });
-      const modal = overlay.querySelector(".instafn-modal");
-      modal.classList.add("instafn-modal--narrow");
-      const content = overlay.querySelector(".instafn-content");
-
-      content.innerHTML = `
-        <div style="text-align: center; padding: 20px 20px 28px 20px;">
-          <p class="instafn-modal-description">${message}</p>
-          <div class="instafn-button-container">
-            <button class="instafn-secondary-button" data-instafn-cancel>${cancelText}</button>
-            <button class="instafn-primary-button" data-instafn-confirm>${confirmText}</button>
-          </div>
-        </div>
-      `;
-
-      const cleanupAndResolve = (value) => {
-        if (document.body.contains(overlay)) {
-          overlay.remove();
-        }
-        resolve(value);
-      };
-
-      content
-        .querySelector("[data-instafn-cancel]")
-        .addEventListener("click", () => cleanupAndResolve(false));
-      content
-        .querySelector("[data-instafn-confirm]")
-        .addEventListener("click", () => cleanupAndResolve(true));
-
-      const closeBtn = modal.querySelector(".instafn-close");
-      if (closeBtn) {
-        closeBtn.onclick = () => cleanupAndResolve(false);
-      }
-
-      // The overlay click handler is already set up in createModal
-      // We just need to override it for this specific case
-      const originalClickHandler = overlay._clickHandler;
-      if (originalClickHandler) {
-        overlay.removeEventListener("click", originalClickHandler);
-      }
-      overlay._clickHandler = (e) => {
-        if (e.target === overlay) {
-          cleanupAndResolve(false);
-        }
-      };
-      overlay.addEventListener("click", overlay._clickHandler);
-    } catch (err) {
-      // Fallback to native confirm
-      resolve(confirm(message));
-    }
+  let resolveConfirmation;
+  const result = new Promise((resolve) => { resolveConfirmation = resolve; });
+  const overlay = await createModal(title, {
+    showTabs: false,
+    onClose: () => resolveConfirmation(false),
+    container,
   });
+  const modal = overlay.querySelector(".instafn-modal");
+  modal.classList.add("instafn-modal--narrow");
+  const content = overlay.querySelector(".instafn-content");
+  content.innerHTML = `
+    <div style="text-align: center; padding: 20px 20px 28px 20px;">
+      <p class="instafn-modal-description"></p>
+      <div class="instafn-button-container">
+        <button class="instafn-secondary-button" data-instafn-cancel></button>
+        <button class="instafn-primary-button" data-instafn-confirm></button>
+      </div>
+    </div>
+  `;
+  content.querySelector(".instafn-modal-description").textContent = message;
+  const cancel = content.querySelector("[data-instafn-cancel]");
+  const confirm = content.querySelector("[data-instafn-confirm]");
+  cancel.textContent = cancelText;
+  confirm.textContent = confirmText;
+  cancel.addEventListener("click", () => overlay._close());
+  confirm.addEventListener("click", () => {
+    resolveConfirmation(true);
+    overlay._close();
+  });
+  return result;
 }
 
-// Also expose on window so the extension's own settings pages (popup.js /
-// settings.js, which run as plain scripts, not bundled modules) can reuse the
-// exact same modal component.
+// Expose the shared component to the settings scripts.
 if (typeof window !== "undefined") {
   window.InstafnModal = { createModal, confirmModal };
 }

@@ -532,6 +532,15 @@
           <div class="section-content" data-section="media">
             <h2 class="section-title">Video & Media</h2>
             <div class="setting">
+            <div class="setting-content">
+              <div class="setting-info">
+                <span class="setting-title">Quick Send</span>
+                <span class="setting-description">Hold the share button, then drag to a recent recipient and release to send. Release elsewhere to dismiss.</span>
+              </div>
+              <label class="toggle"><input type="checkbox" id="enableQuickSend" /><span class="toggle-slider"></span></label>
+            </div>
+          </div>
+          <div class="setting">
               <div class="setting-content">
                 <div class="setting-info">
                   <span class="setting-title">Universal Video Scrubber</span>
@@ -613,6 +622,24 @@
                   <input type="checkbox" id="enableMessageLogger" />
                   <span class="toggle-slider"></span>
                 </label>
+              </div>
+              <div class="setting-nested" id="nestedMessageLogger">
+                <div class="setting">
+                  <div class="setting-content">
+                    <div class="setting-info">
+                      <span class="setting-title">Log Deleted Photos</span>
+                      <span class="setting-description"
+                        >Saves deleted DM photos in the message log. Keeps the
+                        5 most recent photos loaded by Instagram, plus any that
+                        get deleted. Photos stay on this device.</span
+                      >
+                    </div>
+                    <label class="toggle">
+                      <input type="checkbox" id="logDeletedMedia" />
+                      <span class="toggle-slider"></span>
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
             <div class="setting">
@@ -979,17 +1006,6 @@
                 </div>
                 <label class="toggle">
                   <input type="checkbox" id="disableTabSearch" />
-                  <span class="toggle-slider"></span>
-                </label>
-              </div>
-            </div>
-            <div class="setting">
-              <div class="setting-content">
-                <div class="setting-info">
-                  <span class="setting-title">Disable Explore Tab</span>
-                </div>
-                <label class="toggle">
-                  <input type="checkbox" id="disableTabExplore" />
                   <span class="toggle-slider"></span>
                 </label>
               </div>

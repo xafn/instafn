@@ -49,10 +49,7 @@
   animation: instafn-dl-spin 0.7s linear infinite;
 }
 
-/* Posts, reels and stories don't use these styles: their download button is a
- * clone of IG's own Share button (see inject-common.js), so it inherits IG's
- * exact box model and needs no CSS here. A faint hover/active for the cloned
- * item keeps it feeling interactive. */
+/* A faint hover/active for cloned action items keeps them feeling interactive. */
 .instafn-dl-item {
   cursor: pointer;
   transition: opacity 0.12s ease, transform 0.12s ease;
@@ -62,6 +59,19 @@
 }
 .instafn-dl-item:active {
   transform: scale(0.92);
+}
+
+/* Keep the download and Save buttons together in a post's right-aligned group. */
+section .instafn-dl-save-group.instafn-dl-save-group {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+}
+
+/* The div-based action bar has less native space between these controls. */
+section > div.instafn-dl-save-group.instafn-dl-save-group {
+  column-gap: 12px !important;
 }
 
 /* --- Profile picture overlay --- */

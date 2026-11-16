@@ -1,9 +1,9 @@
 /**
- * Download photo attachments sent in DMs.
+ * Download photo and video attachments sent in DMs.
  *
  * Adds a download button to Instagram's own on-hover message action row (the
- * React / Reply / More cluster) — but only for plain photo attachments, never
- * for shared posts/reels, link previews, videos or avatars.
+ * React / Reply / More cluster) for plain attachments, not shared posts/reels,
+ * link previews or avatars.
  *
  * To match the row's spacing/sizing exactly, we CLONE one of IG's existing
  * button spans (same obfuscated classes → same layout), swap its glyph for the
@@ -20,7 +20,7 @@
 
 import { downloadMedia, maybePromptQuality } from "./downloader.js";
 import { showToast, CHECK_ICON } from "../../ui/toast.js";
-import { resolveFullImage } from "./image-source.js";
+import { resolveFullImage, resolveVideoForPoster } from "./image-source.js";
 import { setButtonLoading } from "./inject-common.js";
 
 const VARIANT = "instafn-dl-chatimg";
@@ -62,19 +62,27 @@ async function urlServes(url) {
 const DL_PATHS =
   '<path d="M12 3v12"></path><path d="M7 11l5 5 5-5"></path><path d="M4 20h16"></path>';
 
-// The downloadable photo for an action row, or null when this message isn't a
-// plain photo attachment. A real photo attachment is a CDN <img> that:
-//  - sits in the same message-content wrapper as the action bar,
-//  - is NOT inside a link (shared posts/reels, link previews and avatars wrap
-//    their thumbnail in an <a href>; a plain photo opens a lightbox via
-//    role=button, no navigation), and
-//  - isn't the poster frame of a video attachment.
+function isSharedMedia(element, scope) {
+  if (element.closest("a[href]")) return true;
+  // Shared cards can open via role=button instead of a permalink around the
+  // media. Their author link or Clip badge still distinguishes them from plain
+  // attachments. Stay inside the message so a neighbouring sender avatar/link
+  // doesn't suppress downloads for an actual attachment.
+  const message = element.closest('article, [role="article"], [aria-roledescription="message"]');
+  const card = message && scope.contains(message)
+    ? message
+    : element.closest('[role="button"], button');
+  return !!(card && scope.contains(card) && card.querySelector('a[href], svg[aria-label="Clip"]'));
+}
+
+// The downloadable photo for this action row, excluding shared cards and tiny
+// inline glyphs. Limit the search to the wrapper shared by the bubble and row.
+// A video can initially be rendered as a photo with a play-button overlay.
 function attachmentImageNear(barWrapper) {
   const scope = barWrapper?.parentElement;
   if (!scope) return null;
-  if (scope.querySelector("video")) return null; // video attachment, not a photo
   for (const img of scope.querySelectorAll("img")) {
-    if (img.closest("a[href]")) continue; // shared post/reel/link/avatar
+    if (isSharedMedia(img, scope)) continue;
     const src = img.currentSrc || img.src || "";
     if (!/fbcdn|cdninstagram|fbsbx/i.test(src)) continue;
     const w = img.naturalWidth || parseInt(img.getAttribute("width"), 10) || 0;
@@ -84,29 +92,42 @@ function attachmentImageNear(barWrapper) {
   return null;
 }
 
+function attachmentVideoNear(barWrapper) {
+  const scope = barWrapper?.parentElement;
+  if (!scope) return null;
+  const video = Array.from(scope.querySelectorAll("video")).find((el) => !isSharedMedia(el, scope));
+  const play = Array.from(scope.querySelectorAll('img[src*="playButton"], [aria-label="Play video"]'))
+    .find((el) => !isSharedMedia(el, scope));
+  if (!video && !play) return null;
+  const url = video?.currentSrc || video?.getAttribute("src") || video?.querySelector("source[src]")?.getAttribute("src") || "";
+  // MediaSource blobs and streaming manifests aren't downloadable video files.
+  const directUrl = /^https?:\/\//i.test(url) && !/\.(?:m3u8|mpd|jpe?g|png|webp)(?:[?#]|$)/i.test(url) ? url : "";
+  return { url: directUrl };
+}
+
 // Clone an existing action-row button span into our download button (identical
 // spacing), swap the glyph, strip aria wiring, and attach our handler.
-function buildClone(templateSpan, onClick) {
+function buildClone(templateSpan, onClick, label) {
   const clone = templateSpan.cloneNode(true);
   clone.classList.add(VARIANT);
   clone.removeAttribute("aria-describedby");
 
   const svg = clone.querySelector("svg");
   if (svg) {
-    svg.setAttribute("aria-label", "Download image");
+    svg.setAttribute("aria-label", label);
     svg.setAttribute("fill", "none");
     svg.setAttribute("stroke", "currentColor");
     svg.setAttribute("stroke-width", "2");
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
-    svg.innerHTML = `<title>Download image</title>${DL_PATHS}`;
+    svg.innerHTML = `<title>${label}</title>${DL_PATHS}`;
   }
 
   const roleBtn = clone.querySelector('[role="button"]') || clone;
   roleBtn.removeAttribute("aria-haspopup");
   roleBtn.removeAttribute("aria-expanded");
-  roleBtn.setAttribute("aria-label", "Download image");
-  roleBtn.title = "Download image";
+  roleBtn.setAttribute("aria-label", label);
+  roleBtn.title = label;
 
   let busy = false;
   roleBtn.addEventListener("click", async (e) => {
@@ -134,17 +155,53 @@ function injectForRow(reactSvg) {
   const templateSpan = reactSvg.closest("span");
   const innerRow = templateSpan?.parentElement;
   if (!innerRow) return;
-  if (innerRow.querySelector(`.${VARIANT}`)) return; // already added
+  const existing = innerRow.querySelector(`.${VARIANT}`);
 
-  const barWrapper = innerRow.parentElement; // div[style*="--x-width: 96px"]
+  // Newer markup wraps the action row in a labelled group inside the width
+  // placeholder. The photo is a sibling of that placeholder, not the group.
+  const actionsGroup = innerRow.closest('[role="group"][aria-label="Message actions"]');
+  const barWrapper = actionsGroup?.parentElement || innerRow.parentElement;
   const img = attachmentImageNear(barWrapper);
-  if (!img) return; // not a plain photo attachment — leave the row alone
+  const video = attachmentVideoNear(barWrapper);
+  if (!img && !video) {
+    // Instagram can recycle a row or finish rendering a shared card after our
+    // first scan. Revalidate before deduplicating so its old button is removed.
+    existing?.remove();
+    return;
+  }
+  if (existing) return;
 
   const clone = buildClone(templateSpan, async () => {
-    const live = attachmentImageNear(barWrapper) || img;
-    const rendered = live.currentSrc || live.src || "";
-    if (!rendered) {
-      showToast("Couldn't find this image.", { duration: 2000 });
+    const live = attachmentImageNear(barWrapper);
+    const liveVideo = attachmentVideoNear(barWrapper);
+    const rendered = live?.currentSrc || live?.src || "";
+    if (!rendered && !liveVideo) {
+      showToast("Couldn't find this attachment.", { duration: 2000 });
+      return;
+    }
+    let matchedVideo = null;
+    if (rendered) {
+      try {
+        matchedVideo = await resolveVideoForPoster(rendered);
+      } catch (_) {
+        // A visible video must never fall back to its still image.
+      }
+    }
+    if (liveVideo || matchedVideo) {
+      const candidates = matchedVideo?.candidates || [];
+      const url = candidates[0]?.url || liveVideo?.url;
+      if (!url) {
+        showToast("Couldn't find this video's download link. Try playing it first.", { duration: 3000 });
+        return;
+      }
+      const picked = await maybePromptQuality([{
+        type: "video", username: "instagram", code: "dm_video", index: 1, total: 1,
+        url, candidates: candidates.length ? candidates : [{ url, width: 0, height: 0 }],
+      }]);
+      if (picked === null) return;
+      const ok = await downloadMedia(picked[0]);
+      if (ok) showToast("Saved", { duration: 1500, icon: CHECK_ICON });
+      else showToast("Couldn't save this video.", { duration: 1500 });
       return;
     }
     // Highest quality, in order of reliability:
@@ -182,7 +239,7 @@ function injectForRow(reactSvg) {
     const ok = await downloadMedia(picked[0]);
     if (ok) showToast("Saved", { duration: 1500, icon: CHECK_ICON });
     else showToast("Couldn't save this image.", { duration: 1500 });
-  });
+  }, video ? "Download video" : "Download image");
 
   innerRow.appendChild(clone); // last child → outer edge in both layouts
 }

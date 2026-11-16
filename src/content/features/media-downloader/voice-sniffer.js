@@ -33,8 +33,49 @@
   var PAIR_RE =
     /"attachment_fbid":"(\d{6,})"[^}]*?"attachment_cdn_url":"([^"]+)"/g;
 
+  // DM videos may also arrive in the message response. Relay only thumbnail /
+  // playable URL pairs found within one video attachment object.
+  function scanVideoJson(text) {
+    if (!/playable_url|video_url|video_versions|attachment_cdn_url/.test(text)) return;
+    var docs = [text.replace(/^for\s*\(;;\);\s*/, "")];
+    if (text.indexOf("\n") !== -1) docs = docs.concat(text.split("\n"));
+    var pairs = [];
+    var visited = new Set();
+    function walk(v) {
+      if (!v || typeof v !== "object" || visited.has(v)) return;
+      visited.add(v);
+      var thumbs = new Set();
+      var urls = new Map();
+      function collect(node, depth, context) {
+        if (!node || typeof node !== "object" || depth > 8) return;
+        for (var k in node) {
+          var val = node[k];
+          if (typeof val === "string" && /^https?:\/\//i.test(val)) {
+            if (/\.(?:jpe?g|png|webp)(?:[?#]|$)/i.test(val) || /thumbnail|preview|poster|image_versions/i.test(context + " " + k)) thumbs.add(val);
+            else if (/playable_url|video_url|video_versions|attachment_cdn_url/i.test(k + " " + context) || (k === "url" && /\.mp4(?:[?#]|$)/i.test(val))) urls.set(val, (node.width || 0) * (node.height || 0));
+          } else if (val && typeof val === "object") collect(val, depth + 1, context + " " + k);
+        }
+      }
+      var isVideo = v.media_type === 2 || v.media_type === "video" ||
+        /video/i.test(v.__typename || "") || v.video_versions || v.playable_url || v.video_url;
+      if (isVideo) {
+        collect(v, 0, "");
+        if (thumbs.size && urls.size) {
+          var best = Array.from(urls.entries()).sort(function (a, b) { return b[1] - a[1]; })[0][0];
+          thumbs.forEach(function (poster) { pairs.push({ poster: poster, url: best }); });
+        }
+      }
+      for (var key in v) walk(v[key]);
+    }
+    for (var i = 0; i < docs.length; i++) {
+      try { walk(JSON.parse(docs[i])); } catch (_) {}
+    }
+    if (pairs.length) window.postMessage({ source: "instafn-video-dl", pairs: pairs }, "*");
+  }
+
   function scan(text, whence) {
     if (!text || typeof text !== "string") return;
+    scanVideoJson(text);
     if (text.indexOf("attachment_cdn_url") === -1) return;
 
     if (DEBUG) {

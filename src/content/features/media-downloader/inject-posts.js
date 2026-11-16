@@ -3,9 +3,9 @@
  * post lightbox dialog. All render the standard action bar (Like / Comment /
  * Share … Save).
  *
- * We clone the Share (send) button and drop the clone in right before it, so the
- * button lines up pixel-for-pixel with the native icons and the like/comment
- * counts are never touched. Carousels resolve to every child automatically.
+ * We clone an action button so it lines up with the native icons. In horizontal
+ * bars with a separate Save group, Download goes immediately before Save.
+ * Carousels resolve to every child automatically.
  *
  * Two container shapes exist:
  *  - Classic: the post is an <article> with the action bar inside it (feed,
@@ -16,17 +16,20 @@
  *    on that <section> directly.
  */
 
+import { containsDotStrip } from "../_shared/carouselDots.js";
 import { extractShortcode, resolveByShortcode } from "./ig-api.js";
 import { handlePostDownload } from "./carousel.js";
 import {
   findSendButton,
   buildDownloadClone,
   commonAncestor,
+  isStorySurface,
   rowItem,
   ITEM_CLASS,
 } from "./inject-common.js";
 
 const FLAG = "data-instafn-dl-post";
+const SAVE_GROUP_CLASS = "instafn-dl-save-group";
 
 // The post's own shortcode: prefer the permalink that wraps the timestamp, then
 // any post link inside the scope, then the page URL on permalink routes.
@@ -51,12 +54,13 @@ function shortcodeForScope(scope) {
 // The element used to detect which carousel slide is on screen. In the classic
 // layout the <article> contains the media; in the redesigned permalink the media
 // sits in a sibling column, so climb from the action bar to the nearest ancestor
-// that also contains the carousel (its dot strip `._acnc`). Single-media posts
-// have no dots — `root` is unused for them, so falling back to `scope` is safe.
+// that also contains the carousel (its dot strip, either markup). Single-media
+// posts have no dots — `root` is unused for them, so falling back to `scope` is
+// safe.
 function carouselRootFor(scope) {
   let node = scope;
   for (let i = 0; node && node !== document.body && i < 12; i++) {
-    if (node.querySelector?.("._acnc")) return node;
+    if (containsDotStrip(node)) return node;
     node = node.parentElement;
   }
   return scope;
@@ -68,6 +72,9 @@ function carouselRootFor(scope) {
 //  - `code`:  the post shortcode.
 function injectIntoActionBar(scope, root, code) {
   if (!scope || scope.getAttribute(FLAG) === "1") return;
+  // The story viewer's reply bar is not a post action bar — inject-stories owns
+  // it. Without this, both injectors fire and the story gets two buttons.
+  if (isStorySurface(scope)) return;
   if (scope.querySelector(`.${ITEM_CLASS}`)) {
     scope.setAttribute(FLAG, "1");
     return;
@@ -95,6 +102,30 @@ function injectIntoActionBar(scope, root, code) {
   };
 
   const sendBtn = findSendButton(scope);
+
+  // Horizontal post bars put Save in its own right-aligned section child. Put
+  // Download inside that group so its auto margin still pushes both to the right.
+  const section = anchorBtn.closest("section");
+  const saveBtn = section
+    ?.querySelector('svg[aria-label="Save"], svg[aria-label="Remove"]')
+    ?.closest('[role="button"], button');
+  if (section && scope.contains(section) && saveBtn && section.contains(saveBtn)) {
+    const actionGroup = rowItem(section, anchorBtn);
+    const saveGroup = rowItem(section, saveBtn);
+    if (
+      actionGroup !== saveGroup &&
+      saveGroup !== saveBtn &&
+      saveGroup.parentElement === section &&
+      !saveGroup.matches('[role="button"], button')
+    ) {
+      const item = buildDownloadClone(saveBtn, opts);
+      saveGroup.classList.add(SAVE_GROUP_CLASS);
+      saveGroup.insertBefore(item, saveGroup.firstChild);
+      scope.setAttribute(FLAG, "1");
+      return;
+    }
+  }
+
   let row, template, before;
   if (sendBtn) {
     // Exact: clone the Share row-item and insert it right before Share.
@@ -178,4 +209,7 @@ export function removePostButtons() {
   document
     .querySelectorAll(`.${ITEM_CLASS}[data-dl-surface="post"]`)
     .forEach((el) => el.remove());
+  document
+    .querySelectorAll(`.${SAVE_GROUP_CLASS}`)
+    .forEach((el) => el.classList.remove(SAVE_GROUP_CLASS));
 }

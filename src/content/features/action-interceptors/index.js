@@ -84,6 +84,7 @@ export function interceptLikes() {
         title: "Confirm like",
         message: `Do you want to ${isLiked ? "unlike" : "like"} this post?`,
         confirmText: isLiked ? "Unlike" : "Like",
+        container: el.closest('[role="dialog"]') || undefined,
       };
     },
     clickType: "full",
@@ -219,6 +220,8 @@ export function interceptCalls() {
 export function interceptFollows() {
   intercept({
     matcher: (e) => {
+      // Analyzer buttons handle their own setting-aware confirmation.
+      if (e.target.closest(".instafn-modal-overlay")) return false;
       const btn = find('button, div[role="button"]')(e);
       if (!btn) return false;
       const text = (btn.tagName === "BUTTON"

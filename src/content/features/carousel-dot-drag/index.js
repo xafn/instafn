@@ -9,20 +9,36 @@
  * transforms directly, we drive Instagram's own "Next" / "Go back" carousel
  * buttons. Clicking them triggers IG's native snap-scroll animation and gives us
  * free bounds-clamping — at the first slide there's no back button, at the last
- * there's no next button, so an out-of-range step is a harmless no-op.
+ * there's no next button, so an out-of-range step is a harmless no-op. On the
+ * newer windowed dot markup the dots are themselves "Go to slide N" buttons, so
+ * when no nav buttons exist we step by clicking the neighbouring dot instead —
+ * same clamping, since an out-of-range index has no button either.
+ *
+ * Both dot markups are handled; see ../_shared/carouselDots.js for what they
+ * look like and how dots, geometry and the active slide are read out of each.
  *
  * The dots strip is tiny, so we setPointerCapture on it: the user will almost
  * always drag their cursor off the dots, and capture keeps the move/up events
  * flowing to us anyway.
  */
 
+import {
+  activeDotIndex,
+  closestDotStrip,
+  dotsHitRect,
+  dotsOf,
+  findDotStrips,
+  measureDots,
+  SLIDE_DOT_SELECTOR,
+} from "../_shared/carouselDots.js";
+
 const STYLE_ID = "instafn-carousel-dot-drag-style";
 const BODY_ENABLED_CLASS = "instafn-cdd-enabled";
 const BODY_DRAGGING_CLASS = "instafn-cdd-dragging";
-// Applied while the bare cursor is hovering a carousel's dots region. The dots
-// strip is usually pointer-events:none, so a `cursor` on ._acnc never wins — the
-// element behind it does. We hit-test the pointer instead and force the cursor
-// globally (same !important trick as the dragging state).
+// Applied while the bare cursor is hovering a carousel's dots region. The
+// classic dots strip is pointer-events:none, so a `cursor` on it never wins —
+// the element behind it does. We hit-test the pointer instead and force the
+// cursor globally (same !important trick as the dragging state).
 const BODY_HOVER_CLASS = "instafn-cdd-hover";
 // Applied to the carousel root during a drag to kill IG's slide transition, so
 // each step jumps instantly instead of animating.
@@ -41,9 +57,9 @@ const MIN_DRAG_STEP_PX = 10;
 // travel per slide, so pulling away gives finer scrubbing.
 const PRECISION_FALLOFF_PX = 90;
 
-// The dots strip is only a few px tall and the dots themselves are typically
+// The dots strip is only a few px tall and the classic dots are
 // pointer-events:none, so we can't rely on the event target. Hit-test the
-// pointer against the strip's box, padded so the tiny target is grabbable.
+// pointer against the strip's box (dotsHitRect), padded so it's grabbable.
 const HIT_PAD_X = 10;
 const HIT_PAD_Y = 14;
 
@@ -69,6 +85,18 @@ let dragStepPx = DRAG_STEP_PX;
 // Frame pump: drains banked drag one step per frame so a fast flick traverses
 // many slides reliably (one click per frame → IG re-renders between each).
 let pumpScheduled = false;
+// The element we hung SNAP_CLASS on for this drag (the carousel root, or the
+// post when there's no nav-button root to find).
+let snapEl = null;
+// Whether the pointer actually travelled. Windowed dots are real buttons, and
+// preventDefault on pointerdown doesn't stop the click that follows — so after
+// a drag we swallow it, or releasing over a different dot would jump the
+// carousel somewhere we never scrubbed to. A stationary press still clicks
+// through, keeping IG's own tap-a-dot-to-jump behaviour.
+let dragMoved = false;
+let dragTravel = 0;
+// How far the pointer must travel before a release counts as a drag.
+const CLICK_SUPPRESS_SLOP_PX = 3;
 
 // Hover state: whether the bare cursor is currently over a dots region.
 let hovering = false;
@@ -104,49 +132,32 @@ function ensureStyle() {
 // Carousel detection
 // ---------------------------------------------------------------------------
 
-function countDots(strip) {
-  return strip.querySelectorAll(":scope > ._acnb").length;
+// True if (x, y) falls inside a strip's padded grab box.
+function hitsStrip(strip, x, y) {
+  const r = dotsHitRect(strip);
+  if (r.width === 0 && r.height === 0) return false;
+  return (
+    x >= r.left - HIT_PAD_X &&
+    x <= r.right + HIT_PAD_X &&
+    y >= r.top - HIT_PAD_Y &&
+    y <= r.bottom + HIT_PAD_Y
+  );
 }
 
-// Measure the real dot cluster (not the post-wide ._acnc box): the pitch between
-// adjacent dots, and the dots' vertical centre. pitch = centre-to-centre span of
-// the first→last dot divided by the gaps, i.e. how far one slide is on screen.
-function measureDots(strip) {
-  const dots = strip.querySelectorAll(":scope > ._acnb");
-  if (dots.length < 2) return { pitch: 0, centerY: 0 };
-  const first = dots[0].getBoundingClientRect();
-  const last = dots[dots.length - 1].getBoundingClientRect();
-  const firstCx = first.left + first.width / 2;
-  const lastCx = last.left + last.width / 2;
-  const pitch = (lastCx - firstCx) / (dots.length - 1);
-  const centerY = first.top + first.height / 2;
-  return { pitch, centerY };
-}
-
-// Resolve the dots strip for a pointerdown event. A carousel strip must have ≥2
-// dot children so we don't mistake some other underscore-classed element for a
-// carousel.
+// Resolve the dots strip for a pointerdown event.
 function getDotsContainer(e) {
-  // Fast path: pointer landed directly on the strip or a dot.
-  const direct = e.target?.closest?.("._acnc");
-  if (direct && countDots(direct) >= 2) return direct;
+  // Fast path: pointer landed directly on a strip or a dot. Only the windowed
+  // markup's dots are hittable (they're real buttons), but the classic strip
+  // box itself can still be the target.
+  const direct = closestDotStrip(e.target);
+  if (direct) return direct;
 
-  // Fallback: the dots are usually pointer-events:none, so the real event
+  // Fallback: the classic dots are pointer-events:none, so the real event
   // target is whatever sits behind them. Hit-test the pointer coordinates
   // against each strip's (padded) box instead.
   const { clientX: x, clientY: y } = e;
-  for (const strip of document.querySelectorAll("._acnc")) {
-    if (countDots(strip) < 2) continue;
-    const r = strip.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    if (
-      x >= r.left - HIT_PAD_X &&
-      x <= r.right + HIT_PAD_X &&
-      y >= r.top - HIT_PAD_Y &&
-      y <= r.bottom + HIT_PAD_Y
-    ) {
-      return strip;
-    }
+  for (const strip of findDotStrips()) {
+    if (hitsStrip(strip, x, y)) return strip;
   }
   return null;
 }
@@ -184,14 +195,34 @@ function resolveButton(root, dir) {
   return el.closest("button") || (el.tagName === "BUTTON" ? el : null);
 }
 
+// Windowed-markup fallback: the dots are "Go to slide N" buttons, so step by
+// clicking the neighbour of the one flagged aria-current. Every dot is in the
+// DOM even when scrolled out of the visible window, so this works on long
+// carousels too — and an index past either end simply has no dot, which gives
+// the same clamping the nav buttons do.
+function stepByDot(dir) {
+  if (!dotsEl) return false;
+  const dots = dotsOf(dotsEl);
+  const current = activeDotIndex(dotsEl);
+  if (current < 0) return false;
+  const next = dots[current + dir];
+  // Classic dots are inert divs — clicking one navigates nothing, so don't
+  // report a step (that would swallow banked drag at the carousel's bounds).
+  if (!next?.matches?.(SLIDE_DOT_SELECTOR)) return false;
+  next.click();
+  return true;
+}
+
 // Returns true if a slide actually changed. At a bound the direction's button
 // is absent (no Next on the last slide, no Back on the first), so we report
 // false and the caller drops any banked drag instead of letting it pile up.
 function step(dir) {
   const btn = resolveButton(carouselRoot, dir);
-  if (!btn) return false;
-  btn.click();
-  return true;
+  if (btn) {
+    btn.click();
+    return true;
+  }
+  return stepByDot(dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -205,7 +236,11 @@ function onPointerDown(e) {
   if (!strip) return;
 
   const root = findCarouselRoot(strip);
-  if (!root) return; // dots without a navigable carousel — leave alone
+  // No nav buttons anywhere above the dots is fine on the windowed markup — the
+  // dots themselves navigate. Anything else is dots without a navigable
+  // carousel, so leave it alone.
+  const navigable = !!root || !!dotsOf(strip)[0]?.matches?.(SLIDE_DOT_SELECTOR);
+  if (!navigable) return;
 
   dragging = true;
   dotsEl = strip;
@@ -213,19 +248,22 @@ function onPointerDown(e) {
   activePointerId = e.pointerId;
   lastX = e.clientX;
   accum = 0;
+  dragMoved = false;
+  dragTravel = 0;
 
-  // Map drag distance to the dots' own scale. The ._acnc strip is as wide as the
-  // post, but the dots are a small centred cluster — so measure the dots
-  // themselves (first dot centre → last dot centre) and use the inter-dot pitch
-  // as the per-slide step. Dragging across the actual dots then spans the
-  // carousel, regardless of where in the strip you grab.
+  // Map drag distance to the dots' own scale. The strip box is as wide as the
+  // post (classic) or clipped to a small window (windowed), but either way the
+  // dots are laid out at a fixed pitch — so measure the dots themselves and use
+  // that inter-dot pitch as the per-slide step. Dragging across the actual dots
+  // then tracks them 1:1, regardless of where in the strip you grab.
   const { pitch, centerY } = measureDots(strip);
   baseStepPx = pitch > 0 ? Math.max(MIN_DRAG_STEP_PX, pitch) : DRAG_STEP_PX;
   stripCenterY = centerY;
 
   // Disable the carousel's slide transition for the duration of the drag so
   // every step jumps instantly. Restored on release.
-  root.classList.add(SNAP_CLASS);
+  snapEl = root || strip.closest("article") || null;
+  snapEl?.classList.add(SNAP_CLASS);
 
   // Keep move/up events coming even as the cursor leaves the tiny dots strip.
   try {
@@ -251,6 +289,9 @@ function onPointerMove(e) {
   const dx = e.clientX - lastX;
   if (dx === 0) return;
   lastX = e.clientX;
+
+  dragTravel += Math.abs(dx);
+  if (dragTravel > CLICK_SUPPRESS_SLOP_PX) dragMoved = true;
 
   // Pivot/lever precision: scale the per-slide travel by how far the cursor is
   // (vertically) from the dots. Right at the dots it's the base step (one
@@ -306,6 +347,24 @@ function schedulePump() {
   requestAnimationFrame(pumpStep);
 }
 
+// Eat the click that the browser synthesises from the drag's pointerdown/up
+// pair (preventDefault on pointerdown suppresses the mouse events but not the
+// click). Self-clears on a timer in case no click follows — e.g. the pointer
+// was released outside the element it went down on.
+function suppressNextClick() {
+  const swallow = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    cleanup();
+  };
+  const cleanup = () => {
+    clearTimeout(timer);
+    window.removeEventListener("click", swallow, true);
+  };
+  const timer = setTimeout(cleanup, 300);
+  window.addEventListener("click", swallow, true);
+}
+
 function onPointerUp(e) {
   if (!dragging) return;
   if (e && activePointerId !== null && e.pointerId !== activePointerId) return;
@@ -318,13 +377,21 @@ function onPointerUp(e) {
     }
   }
 
-  if (carouselRoot) carouselRoot.classList.remove(SNAP_CLASS);
+  if (snapEl) snapEl.classList.remove(SNAP_CLASS);
+
+  // Windowed dots are buttons and the release still produces a click on
+  // whichever one we ended over; after an actual drag that would jump the
+  // carousel off wherever we scrubbed to, so eat exactly that one click.
+  if (dragMoved) suppressNextClick();
 
   dragging = false;
   dotsEl = null;
   carouselRoot = null;
+  snapEl = null;
   activePointerId = null;
   accum = 0;
+  dragMoved = false;
+  dragTravel = 0;
 
   document.body.classList.remove(BODY_DRAGGING_CLASS);
 
@@ -341,18 +408,8 @@ function onPointerUp(e) {
 // coordinate hit-test as the drag fallback, used to drive the hover cursor
 // because the dots strip itself is pointer-events:none.
 function isOverDots(x, y) {
-  for (const strip of document.querySelectorAll("._acnc")) {
-    if (countDots(strip) < 2) continue;
-    const r = strip.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    if (
-      x >= r.left - HIT_PAD_X &&
-      x <= r.right + HIT_PAD_X &&
-      y >= r.top - HIT_PAD_Y &&
-      y <= r.bottom + HIT_PAD_Y
-    ) {
-      return true;
-    }
+  for (const strip of findDotStrips()) {
+    if (hitsStrip(strip, x, y)) return true;
   }
   return false;
 }

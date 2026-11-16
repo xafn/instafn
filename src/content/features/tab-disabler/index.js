@@ -13,11 +13,6 @@ const TAB_RULES = [
       (ariaLabel === "Search" || text === "search"),
   },
   {
-    key: "explore",
-    match: ({ href, ariaLabel, text }) =>
-      href === "/explore/" || ariaLabel === "Explore" || text === "explore",
-  },
-  {
     key: "reels",
     match: ({ href, ariaLabel, text }) =>
       href === "/reels/" || ariaLabel === "Reels" || text === "reels",
@@ -147,19 +142,6 @@ function injectEarlyHideCSS(disabledTabsSet) {
       a[role="link"][aria-label="Search"],
       a[role="link"][href="#"]:has(svg[aria-label*="Search" i]),
       a[role="link"][href="/"]:has(svg[aria-label*="Search" i]) {
-        display: none !important;
-      }
-    `);
-  }
-
-  if (disabledTabsSet.has("explore")) {
-    cssRules.push(`
-      a[role="link"][href="/explore/"],
-      a[role="link"][href="/explore"],
-      a[role="link"][aria-label="Explore"],
-      a[role="link"][aria-label*="Explore" i],
-      a[role="link"]:has(svg[aria-label="Explore"]),
-      a[role="link"]:has(svg[aria-label*="Explore" i]) {
         display: none !important;
       }
     `);

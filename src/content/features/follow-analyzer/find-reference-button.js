@@ -1,83 +1,23 @@
-// Locates a known profile action button (e.g. "Edit profile", "Follow",
-// "Message") and returns it along with its wrapper and flex container, so other
-// buttons can be injected alongside it. Mirrors Instagram's nested ".html-div"
-// layout on profile headers.
-
-const REFERENCE_BUTTON_LABELS = [
-  "Message",
-  "Follow Back",
-  "Follow",
-  "Requested",
-  "View archive",
-  "Edit profile",
-  "Edit Profile",
-  "Following",
-];
+const ACTION_SELECTOR = "button, [role='button'], a[role='link']";
+const OWN_ACTIONS = new Set(["Edit profile", "Edit Profile", "View archive", "Share profile"]);
 
 export function findReferenceButton() {
-  const header = document.querySelector("header");
-  const sections = Array.from(document.querySelectorAll("section")).filter(
-    (section) => {
-      if (header && !header.contains(section)) {
-        const headerRect = header.getBoundingClientRect();
-        if (section.getBoundingClientRect().top > headerRect.bottom + 500) {
-          return false;
-        }
-      }
-      return !!section.querySelector("button, [role='button'], a[role='link']");
-    }
+  const actions = [...document.querySelectorAll(ACTION_SELECTOR)].filter(button =>
+    OWN_ACTIONS.has(button.textContent?.trim()) && !button.closest(".instafn-modal-overlay") &&
+    button.closest("header, section")
   );
-
-  const scopes = [];
-  if (header) scopes.push(header);
-  scopes.push(...sections);
-
-  for (const label of REFERENCE_BUTTON_LABELS) {
-    const matches = Array.from(
-      document.querySelectorAll("button, [role='button'], a[role='link']")
-    ).filter((el) => el.textContent?.trim() === label);
-    if (matches.length === 0) continue;
-
-    for (const button of matches) {
-      const scope = scopes.find((s) => s.contains(button));
-      if (!scope) continue;
-
-      let wrapper = button.closest(".html-div");
-      if (!wrapper) continue;
-
-      let parent = wrapper.parentElement;
-      let container = null;
-      while (parent && parent !== document.body) {
-        const htmlDivChildren = Array.from(parent.children || []).filter(
-          (child) => child.classList && child.classList.contains("html-div")
-        );
-        if (htmlDivChildren.length >= 1 && scope.contains(parent)) {
-          container = parent;
-          // Walk the wrapper up so it is a direct child of the container.
-          let candidate = wrapper;
-          while (candidate && candidate.parentElement !== container) {
-            const candidateParent = candidate.parentElement;
-            if (
-              candidateParent &&
-              candidateParent.classList &&
-              candidateParent.classList.contains("html-div")
-            ) {
-              candidate = candidateParent;
-            } else {
-              break;
-            }
-          }
-          if (candidate && candidate.parentElement === container) {
-            wrapper = candidate;
-          }
-          break;
-        }
-        parent = parent.parentElement;
-      }
-
-      if (container) return { button, wrapper, container };
-    }
+  const button = actions.find(action => /^Edit profile$/i.test(action.textContent.trim()));
+  if (!button) return null;
+  const scope = button.closest("header") || button.closest("section");
+  // Find the row containing separate native actions, not the first html-div
+  // inside one button. Wait for the row if React is still building it.
+  for (let container = button.parentElement; container && scope.contains(container); container = container.parentElement) {
+    const branches = [...container.children].filter(child =>
+      actions.some(action => child === action || child.contains(action))
+    );
+    if (branches.length < 2) continue;
+    const wrapper = branches.find(child => child === button || child.contains(button));
+    return { button, wrapper, container, branches, actions };
   }
-
   return null;
 }

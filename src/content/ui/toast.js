@@ -1,8 +1,9 @@
 /**
  * Reusable Toast/Tooltip Component
  *
- * Displays temporary messages in the center of the screen.
- * Can be used for notifications, tooltips, and feedback messages.
+ * Mirrors Instagram's own toaster: a blurred pill anchored to the bottom of the
+ * viewport. Colours, type and motion come from Instagram's CSS custom
+ * properties (with fallbacks) so the toast tracks their theme automatically.
  */
 
 // A bare checkmark tick (no surrounding circle), stroked with currentColor so it
@@ -13,13 +14,69 @@ export const CHECK_ICON =
   '<polyline points="20 6 9 17 4 12"></polyline>' +
   "</svg>";
 
+const STYLES = `
+  .instafn-toaster {
+    position: fixed;
+    inset-inline: 0;
+    bottom: 0;
+    display: flex;
+    justify-content: center;
+    padding: 0 16px var(--toast-container-padding-vertical, 16px);
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 999999;
+  }
+  .instafn-toast-pill {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    box-sizing: border-box;
+    width: auto;
+    max-width: min(var(--toaster-view-max-width, 328px), calc(100vw - 32px));
+    min-height: 44px;
+    margin-inline: auto;
+    padding: 2px 16px;
+    border-radius: 16px;
+    background-color: #2b303680;
+    backdrop-filter: blur(45px);
+    -webkit-backdrop-filter: blur(45px);
+    box-shadow: 0 2px 16px #0c10141a, 0 4px 40px #0c10141a;
+    color: rgb(var(--ig-primary-text, 245, 245, 245));
+    font-family: var(--font-family-system, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif);
+    font-size: var(--system-14-font-size, 14px);
+    line-height: var(--system-14-line-height, 18px);
+    font-weight: var(--font-weight-system-regular, 400);
+    animation: instafn-toast-in var(--fds-duration-short-in, 0.28s) var(--ig-animation-move-in, cubic-bezier(0.17, 0.17, 0, 1));
+  }
+  .instafn-toast-pill[data-leaving="true"] {
+    animation: instafn-toast-out var(--fds-duration-short-out, 0.2s) var(--ig-animation-move-out, cubic-bezier(0.17, 0.17, 0, 1)) forwards;
+  }
+  .instafn-toast-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .instafn-toast-glyph {
+    display: inline-flex;
+    flex: none;
+  }
+  @keyframes instafn-toast-in {
+    from { opacity: 0; transform: translateY(12px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes instafn-toast-out {
+    from { opacity: 1; transform: translateY(0); }
+    to { opacity: 0; transform: translateY(8px); }
+  }
+`;
+
 /**
- * Shows a toast message in the center of the screen
+ * Shows a toast message anchored to the bottom-center of the screen
  * @param {string} message - The message to display
  * @param {Object} options - Configuration options
  * @param {number} options.duration - How long to show the toast in ms (default: 2000)
  * @param {string} options.id - Unique ID for the toast (default: 'instafn-toast')
- * @param {string} options.icon - Optional leading SVG markup (e.g. CHECK_ICON)
+ * @param {string} options.icon - Optional trailing SVG markup (e.g. CHECK_ICON)
  */
 export function showToast(message, options = {}) {
   const { duration = 2000, id = "instafn-toast", icon = null } = options;
@@ -32,79 +89,41 @@ export function showToast(message, options = {}) {
   if (!document.getElementById("instafn-toast-styles")) {
     const style = document.createElement("style");
     style.id = "instafn-toast-styles";
-    style.textContent = `
-      @keyframes instafn-toast-fade-in {
-        from {
-          opacity: 0;
-          transform: translate(-50%, -50%) scale(0.98);
-        }
-        to {
-          opacity: 1;
-          transform: translate(-50%, -50%) scale(1);
-        }
-      }
-      @keyframes instafn-toast-fade-out {
-        from {
-          opacity: 1;
-          transform: translate(-50%, -50%) scale(1);
-        }
-        to {
-          opacity: 0;
-          transform: translate(-50%, -50%) scale(0.98);
-        }
-      }
-    `;
+    style.textContent = STYLES;
     document.head.appendChild(style);
   }
 
-  // Create toast element
-  const toast = document.createElement("div");
-  toast.id = id;
+  const container = document.createElement("div");
+  container.id = id;
+  container.className = "instafn-toaster";
+
+  const pill = document.createElement("div");
+  pill.className = "instafn-toast-pill";
+  pill.setAttribute("role", "alert");
+  pill.setAttribute("aria-live", "polite");
+  pill.setAttribute("aria-atomic", "true");
+
+  const label = document.createElement("span");
+  label.className = "instafn-toast-label";
+  label.textContent = message;
+  pill.appendChild(label);
+
   if (icon) {
-    // text + trailing icon on one centred row. The icon markup is a trusted
-    // in-extension constant (never user content), so innerHTML is safe here.
-    const label = document.createElement("span");
-    label.textContent = message;
+    // The icon markup is a trusted in-extension constant (never user content),
+    // so innerHTML is safe here.
     const glyph = document.createElement("span");
-    glyph.style.display = "inline-flex";
+    glyph.className = "instafn-toast-glyph";
     glyph.innerHTML = icon;
-    toast.append(label, glyph);
-  } else {
-    toast.textContent = message;
+    pill.appendChild(glyph);
   }
 
-  // Apply unified styles
-  Object.assign(toast.style, {
-    position: "fixed",
-    top: "50%",
-    left: "50%",
-    transform: "translate(-50%, -50%)",
-    display: "inline-flex",
-    alignItems: "center",
-    gap: "7px",
-    background: "rgba(0, 0, 0, 0.72)",
-    color: "#fff",
-    padding: "10px 16px",
-    borderRadius: "8px",
-    fontSize: "14px",
-    fontWeight: "600",
-    zIndex: "999999",
-    pointerEvents: "none",
-    boxShadow: "0 6px 18px rgba(0, 0, 0, 0.35)",
-    fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-    animation: "instafn-toast-fade-in 0.15s ease-out",
-  });
-
-  document.body.appendChild(toast);
+  container.appendChild(pill);
+  document.body.appendChild(container);
 
   // Remove toast after duration
   setTimeout(() => {
-    if (toast.parentElement) {
-      toast.style.transition = "opacity 200ms ease, transform 200ms ease";
-      toast.style.opacity = "0";
-      toast.style.transform = "translate(-50%, -50%) scale(0.96)";
-      setTimeout(() => toast.remove(), 220);
-    }
+    if (!container.parentElement) return;
+    pill.dataset.leaving = "true";
+    setTimeout(() => container.remove(), 250);
   }, duration);
 }

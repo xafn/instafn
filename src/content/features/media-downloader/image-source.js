@@ -14,7 +14,7 @@
  * trick the post carousel uses to line a slide up with its API entry.
  */
 
-import { fetchThreadItems } from "./dm-thread-api.js";
+import { currentThreadUrlId, fetchThreadItems } from "./dm-thread-api.js";
 
 // The long numeric id in a CDN media filename, shared across every rendition of
 // the same image. Position-independent, so it survives IG's URL transforms.
@@ -61,15 +61,83 @@ function indexItem(item, byToken) {
   })(item);
 }
 
+// Associate a video's poster with its playable renditions from the same thread
+// item. Refuse ambiguous items containing multiple video objects: a thumbnail
+// must never lead to another message's video.
+function indexVideoItem(item, byToken) {
+  const seen = new Set();
+  const imageTokens = new Set();
+  const videos = [];
+  let videoMarked = false;
+  (function walk(v) {
+    if (!v || typeof v !== "object" || seen.has(v)) return;
+    seen.add(v);
+    if (!Array.isArray(v)) {
+      const videoVersions = Array.isArray(v.video_versions) ? v.video_versions : [];
+      const candidates = videoVersions.filter((c) => c && typeof c.url === "string" && /^https?:\/\//i.test(c.url));
+      const isVideoAttachment = /video/i.test(v.__typename || "") || v.media_type === 2 || v.media_type === "video";
+      for (const key of ["playable_url", "playable_url_quality_hd", "video_url", ...(isVideoAttachment ? ["attachment_cdn_url"] : [])]) {
+        if (typeof v[key] === "string" && /^https?:\/\//i.test(v[key])) {
+          candidates.push({ url: v[key], width: v.width || 0, height: v.height || 0 });
+        }
+      }
+      if (candidates.length) videos.push(normCandidates(candidates));
+      if (v.media_type === 2 || v.media_type === "video" || videoVersions.length || v.video_dash_manifest || v.playable_url || v.video_url) videoMarked = true;
+      for (const [key, value] of Object.entries(v)) {
+        if (typeof value === "string" && /^(?:thumbnail|preview|image|poster).*url$/i.test(key)) {
+          const token = mediaToken(value);
+          if (token) imageTokens.add(token);
+        }
+      }
+      for (const c of v.image_versions2?.candidates || v.image_versions?.candidates || []) {
+        const token = mediaToken(c?.url);
+        if (token) imageTokens.add(token);
+      }
+    }
+    for (const child of Object.values(v)) walk(child);
+  })(item);
+
+  if (!videoMarked) return;
+  const ladder = videos.length === 1 ? videos[0] : [];
+  for (const token of imageTokens) {
+    // A duplicate poster mapping is ambiguous, so never guess.
+    if (byToken.has(token)) byToken.set(token, null);
+    else byToken.set(token, ladder);
+  }
+}
+
 const TTL_MS = 30 * 1000;
 let cache = null; // { ts, byToken:Map<token, candidates[]> }
+const capturedVideos = new Map();
+let videoListenerInstalled = false;
+
+function ensureVideoListener() {
+  if (videoListenerInstalled || typeof window === "undefined") return;
+  videoListenerInstalled = true;
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || event.data?.source !== "instafn-video-dl" || !Array.isArray(event.data.pairs)) return;
+    for (const pair of event.data.pairs) {
+      const token = mediaToken(pair?.poster);
+      if (!token || typeof pair.url !== "string" || !/^https?:\/\//i.test(pair.url)) continue;
+      const existing = capturedVideos.get(token);
+      if (existing && existing !== pair.url) capturedVideos.set(token, null);
+      else if (!capturedVideos.has(token)) capturedVideos.set(token, pair.url);
+    }
+  });
+}
+
+ensureVideoListener();
 
 async function getImageMap(force) {
-  if (!force && cache && Date.now() - cache.ts < TTL_MS) return cache;
+  if (!force && cache && cache.threadId === currentThreadUrlId() && Date.now() - cache.ts < TTL_MS) return cache;
   const items = await fetchThreadItems(2); // best-effort: two newest pages
   const byToken = new Map();
-  for (const it of items) indexItem(it, byToken);
-  cache = { ts: Date.now(), byToken };
+  const videosByToken = new Map();
+  for (const it of items) {
+    indexItem(it, byToken);
+    indexVideoItem(it, videosByToken);
+  }
+  cache = { ts: Date.now(), threadId: currentThreadUrlId(), byToken, videosByToken };
   return cache;
 }
 
@@ -91,4 +159,19 @@ export async function resolveFullImage(renderedUrl) {
   }
   if (!ladder || !ladder.length) return null;
   return { url: ladder[0].url, candidates: ladder };
+}
+
+/** Resolve a poster URL to its video's renditions, if the thread identifies it. */
+export async function resolveVideoForPoster(renderedUrl) {
+  ensureVideoListener();
+  const token = mediaToken(renderedUrl);
+  if (!token) return null;
+  if (capturedVideos.has(token)) {
+    const url = capturedVideos.get(token);
+    return { candidates: url ? [{ url, width: 0, height: 0 }] : [] };
+  }
+  let map = await getImageMap(cache?.threadId !== currentThreadUrlId());
+  if (!map.videosByToken.has(token)) map = await getImageMap(true);
+  if (!map.videosByToken.has(token)) return null;
+  return { candidates: map.videosByToken.get(token) || [] };
 }

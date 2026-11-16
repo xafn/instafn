@@ -1,728 +1,114 @@
 import { injectStylesheet } from "../../utils/styleLoader.js";
 
+// Set to true to log detection/injection decisions to the console.
+const DEBUG = false;
+function dbg(...args) {
+  if (DEBUG) console.log("[instafn-scrubber]", ...args);
+}
+
+const BAR_HEIGHT = 14; // container height used to bottom-align to the video
+const HOST_CLASS = "instafn-scrubber-host";
+
 let observer = null;
 let isEnabled = false;
 
-function isReelContext(element) {
-  if (!element) return false;
+// A scrubber is mounted inside the video's surface so browser-composited
+// scrolling and opacity transitions affect them together.
+const activeVideos = new Set();
+const hostUsers = new WeakMap();
+let rafRunning = false;
 
-  // Check URL path for reels
-  const pathname = window.location.pathname;
-  if (pathname.includes("/reels/") || pathname.includes("/reel/")) {
-    return true;
-  }
+// Latest cursor position. Hover is detected by testing this point against each
+// video's rectangle every frame — we CAN'T use the video's own mouseenter,
+// because Instagram layers overlays on top of the video so the pointer is never
+// actually over the <video> element itself.
+let mouseX = -1;
+let mouseY = -1;
+let mouseTracking = false;
+let lastLocation = "";
 
-  // Check for reel-specific DOM structures
-  if (
-    element.closest('[data-testid="reel"]') ||
-    element.closest('a[href*="/reels/"]') ||
-    element.closest('a[href*="/reels/audio/"]')
-  ) {
-    return true;
-  }
-
-  // Check if parent container has reel-like structure
-  let container = element.parentElement;
-  let depth = 0;
-  while (container && depth < 10) {
-    const containerClasses = container.className || "";
-    // Check for reel-specific class patterns
-    if (
-      containerClasses.includes("xyamay9") ||
-      containerClasses.includes("x1l90r2v") ||
-      container.querySelector('a[href*="/reels/"]') ||
-      container.querySelector('a[href*="/reels/audio/"]')
-    ) {
-      return true;
-    }
-    container = container.parentElement;
-    depth++;
-  }
-
-  return false;
+function ensureMouseTracking() {
+  if (mouseTracking) return;
+  mouseTracking = true;
+  document.addEventListener(
+    "mousemove",
+    (e) => {
+      mouseX = e.clientX;
+      mouseY = e.clientY;
+    },
+    { passive: true, capture: true }
+  );
 }
 
-function isCallContext() {
-  // Check if we're on a call page
-  return window.location.pathname.includes("/call/");
+function pointInRect(x, y, rect) {
+  return (
+    x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom
+  );
 }
 
-function isDMChatVideo(element) {
-  if (!element) return false;
-
-  // Check if we're on a DM page
-  const pathname = window.location.pathname;
-  if (pathname.includes("/direct/") || pathname.includes("/direct")) {
-    return true;
-  }
-
-  // Check if video is within a DM chat container
-  // DM chats have specific aria-labels and structures
-  let container = element.parentElement;
-  let depth = 0;
-  while (container && depth < 15) {
-    // Check for DM-specific indicators
-    const ariaLabel = container.getAttribute("aria-label") || "";
-    if (
-      ariaLabel.includes("Conversation") ||
-      ariaLabel.includes("conversation") ||
-      ariaLabel.includes("Message") ||
-      ariaLabel.includes("message")
-    ) {
-      // Check if it's actually a DM chat (not just any conversation)
-      // DM chat containers often have specific class patterns or data attributes
-      const containerClasses = container.className || "";
-      if (
-        container.closest('div[role="dialog"]') ||
-        container.closest('div[aria-label*="Conversation"]') ||
-        container.closest('div[aria-label*="conversation"]')
-      ) {
-        // Additional check: look for DM-specific URL patterns in links
-        const hasDMLink = container.querySelector('a[href*="/direct/"]');
-        if (hasDMLink) {
-          return true;
-        }
-      }
-    }
-
-    // Check for direct message thread indicators
-    if (container.querySelector && container.querySelector('a[href*="/direct/t/"]')) {
-      return true;
-    }
-
-    container = container.parentElement;
-    depth++;
-  }
-
-  return false;
-}
-
-function isExploreGridVideo(element) {
-  if (!element) return false;
-
-  // Check if we're on the explore page
-  const pathname = window.location.pathname;
-  if (!pathname.includes("/explore/") && pathname !== "/explore/") {
+// Instagram puts its own playback controls in siblings above the video. A hit
+// anywhere inside a similarly sized video surface is valid, but a hit on a
+// separate panel or dialog must not make a background video's bar visible.
+function isVideoSurfaceAt(video, rect, x, y) {
+  if (x < 0 || y < 0 || x >= window.innerWidth || y >= window.innerHeight) {
     return false;
   }
+  const hit = document.elementsFromPoint(x, y).find(
+    (element) => !element.closest(".instafn-reel-scrubber")
+  );
+  if (!hit) return false;
 
-  // Check if video is in a modal/dialog/popup (these should get scrubbers)
-  // Modals typically have specific attributes or are in specific containers
-  if (
-    element.closest('[role="dialog"]') ||
-    element.closest('[role="presentation"]') ||
-    element.closest('div[style*="position: fixed"]') ||
-    element.closest('div[style*="z-index"]') ||
-    element.closest('div[aria-modal="true"]')
-  ) {
-    return false; // In a modal, so allow scrubber
-  }
+  const overlay = hit.closest(
+    '[role="dialog"], [role="menu"], [aria-modal="true"]'
+  );
+  if (overlay && !overlay.contains(video)) return false;
+  if (hit === video || hit.contains(video)) return true;
 
-  // Check if video is in a grid container (explore grid)
-  // Explore grid has specific class patterns like x121lspk (grid template columns)
-  let container = element.parentElement;
-  let depth = 0;
-  while (container && depth < 15) {
-    const containerClasses = container.className || "";
-    // Check for explore grid patterns
+  let surface = video.parentElement;
+  while (surface && surface !== document.body) {
+    const bounds = surface.getBoundingClientRect();
     if (
-      containerClasses.includes("x121lspk") || // grid template columns
-      containerClasses.includes("xrvj5dj") || // grid related
-      containerClasses.includes("xqketvx") // grid related
+      surface.contains(hit) &&
+      bounds.width <= rect.width * 1.2 + 32 &&
+      bounds.height <= rect.height * 1.2 + 32
     ) {
-      // Make sure it's not in a modal
-      const hasModalParent =
-        container.closest('[role="dialog"]') ||
-        container.closest('[role="presentation"]') ||
-        container.closest('div[aria-modal="true"]');
-      if (!hasModalParent) {
-        return true; // In explore grid, skip scrubber
-      }
+      return true;
     }
-    container = container.parentElement;
-    depth++;
+    surface = surface.parentElement;
   }
-
   return false;
 }
 
-function ensureRelativePositioning(container) {
-  const computed = window.getComputedStyle(container);
-  if (computed.position === "static") {
-    container.style.position = "relative";
-  }
-  // Create stacking context so z-index within works as intended
-  if (computed.isolation !== "isolate") {
-    container.style.isolation = "isolate";
-  }
+function isBarUncovered(video, rect) {
+  if (rect.bottom > window.innerHeight || rect.bottom <= 0) return false;
+  const y = rect.bottom - Math.min(3, rect.height / 2);
+  return [0.05, 0.5, 0.95].every((fraction) =>
+    isVideoSurfaceAt(video, rect, rect.left + rect.width * fraction, y)
+  );
 }
 
-function disableBlockingOverlays(rootContainer) {
-  // Common IG overlay masks that can intercept clicks
-  const masks = rootContainer.querySelectorAll(
-    [
-      "div.x1ey2m1c.x9f619.xtijo5x.x1o0tod.x10l6tqk.x13vifvy.x1ypdohk",
-      'div.x5yr21d.x10l6tqk.x13vifvy.xh8yej3[data-visualcompletion="ignore"]',
-      'div[role="presentation"] .x1ey2m1c',
-      'div[aria-hidden="true"], div[aria-hidden="true"] *',
-      '[data-visualcompletion="ignore-late-mutation"]',
-    ].join(",")
-  );
-  masks.forEach((el) => {
-    el.style.pointerEvents = "none";
-  });
-}
-
-function makeButtonClickable(button, rootContainer) {
-  if (!button) return;
-
-  button.style.pointerEvents = "auto";
-  button.style.setProperty("pointer-events", "auto", "important");
-  let parent = button.parentElement;
-  let depth = 0;
-  while (parent && parent !== rootContainer && depth < 10) {
-    if (parent.style.pointerEvents === "none") {
-      parent.style.pointerEvents = "auto";
-      parent.style.setProperty("pointer-events", "auto", "important");
-    }
-    parent = parent.parentElement;
-    depth++;
-  }
-}
-
-function rearrangeVideoAfterInstanceKey(video) {
-  const rootContainer = video.parentElement;
-  if (!rootContainer) return;
-  const instanceKeyContainer = rootContainer.querySelector(
-    "[data-instancekey]"
-  );
-  if (!instanceKeyContainer) return;
-
-  if (instanceKeyContainer.nextSibling !== video) {
-    instanceKeyContainer.parentNode.insertBefore(
-      video,
-      instanceKeyContainer.nextSibling
-    );
-  }
-
-  // After rearranging, ensure overlays/buttons are correctly layered and unblocked
-  disableBlockingOverlays(rootContainer);
-}
-
-function setupFeedVideoScrubber(video, rootContainer, scrubberContainer) {
-  // Get references to scrubber elements
-  const scrubberTrack = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-track"
-  );
-  const scrubberProgress = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-progress"
-  );
-  const scrubberHandle = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-handle"
-  );
-  const timePill = scrubberContainer.querySelector(".instafn-reel-time-pill");
-
-  if (!scrubberTrack || !scrubberProgress || !scrubberHandle || !timePill) {
-    return; // Elements not found
-  }
-
-  // Handle scrubbing state
-  let isScrubbing = false;
-  let wasPlaying = false;
-
-  const formatTime = (seconds) => {
-    if (!isFinite(seconds) || isNaN(seconds)) return "0:00";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const formatTimeRange = (current, total) => {
-    return `${formatTime(current)} / ${formatTime(total)}`;
-  };
-
-  // Update progress on timeupdate (only when not scrubbing)
-  const updateProgress = () => {
+function getVideoOpacity(video, host) {
+  let opacity = 1;
+  let insideHost = true;
+  for (let element = video; element; element = element.parentElement) {
+    const style = window.getComputedStyle(element);
+    if (element === host) insideHost = false;
     if (
-      !isScrubbing &&
-      video.duration &&
-      isFinite(video.duration) &&
-      video.duration > 0
+      style.display === "none" ||
+      style.visibility !== "visible" ||
+      Number(style.opacity) === 0
     ) {
-      const progress = Math.max(
-        0,
-        Math.min(100, (video.currentTime / video.duration) * 100)
-      );
-      // Update progress bar - use setProperty to ensure it works
-      scrubberProgress.style.setProperty("width", `${progress}%`, "important");
-      // Update handle position
-      scrubberHandle.style.left = `${progress}%`;
+      return 0;
     }
-  };
-
-  // Set up video event listeners
-  const setupVideoListeners = () => {
-    video.addEventListener("timeupdate", updateProgress);
-    video.addEventListener("loadedmetadata", () => {
-      updateProgress();
-    });
-    video.addEventListener("loadeddata", () => {
-      updateProgress();
-    });
-    video.addEventListener("canplay", () => {
-      updateProgress();
-    });
-    video.addEventListener("progress", () => {
-      updateProgress();
-    });
-
-    // Initial update if video is already ready
-    if (video.readyState >= 2) {
-      updateProgress();
-    }
-  };
-
-  setupVideoListeners();
-
-  // Also use requestAnimationFrame for smooth updates
-  let rafId = null;
-  const rafUpdate = () => {
-    if (!isScrubbing && video.readyState >= 2) {
-      updateProgress();
-    }
-    rafId = requestAnimationFrame(rafUpdate);
-  };
-  rafId = requestAnimationFrame(rafUpdate);
-
-  // Get mouse/touch position relative to track
-  const getPositionFromEvent = (e) => {
-    const rect = scrubberTrack.getBoundingClientRect();
-    const clientX =
-      e.clientX !== undefined ? e.clientX : e.touches?.[0]?.clientX;
-    if (clientX === undefined) return null;
-    const x = clientX - rect.left;
-    return Math.max(0, Math.min(rect.width, x));
-  };
-
-  const updateTimePill = (percent) => {
-    if (!video.duration || !isFinite(video.duration)) return;
-    const time = (percent / 100) * video.duration;
-    timePill.textContent = formatTimeRange(time, video.duration);
-    // Time pill stays centered - don't set left position
-    timePill.classList.add("visible");
-  };
-
-  const startScrubbing = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    isScrubbing = true;
-    wasPlaying = !video.paused;
-    video.pause();
-    scrubberContainer.style.opacity = "1";
-    // Remove transition delay when scrubbing
-    scrubberHandle.classList.add("scrubbing");
-
-    const pos = getPositionFromEvent(e);
-    if (pos !== null) {
-      const rect = scrubberTrack.getBoundingClientRect();
-      const percent = (pos / rect.width) * 100;
-      updateTimePill(percent);
-      scrub(e);
-    }
-  };
-
-  const scrub = (e) => {
-    if (!isScrubbing) return;
-    const pos = getPositionFromEvent(e);
-    if (pos === null) return;
-
-    const rect = scrubberTrack.getBoundingClientRect();
-    const percent = Math.max(0, Math.min(100, (pos / rect.width) * 100));
-
-    if (video.duration && isFinite(video.duration) && video.duration > 0) {
-      const time = (percent / 100) * video.duration;
-      video.currentTime = time;
-      // Update instantly without transition
-      scrubberProgress.style.transition = "none";
-      scrubberProgress.style.setProperty("width", `${percent}%`, "important");
-      scrubberHandle.style.left = `${percent}%`;
-      scrubberHandle.style.transition = "opacity 0.2s, left 0s !important";
-      updateTimePill(percent);
-    }
-  };
-
-  const stopScrubbing = (e) => {
-    if (!isScrubbing) return;
-    isScrubbing = false;
-    timePill.classList.remove("visible");
-    // Restore transition for smooth playback
-    scrubberHandle.classList.remove("scrubbing");
-    scrubberHandle.style.transition = "";
-    scrubberProgress.style.transition = "";
-
-    // Don't auto-hide if hovering
-    if (!rootContainer.matches(":hover")) {
-      scrubberContainer.style.opacity = "";
-    }
-
-    // Resume playing if it was playing before
-    if (wasPlaying) {
-      video.play().catch(() => {
-        // Ignore play errors
-      });
-    }
-  };
-
-  // Mouse events
-  scrubberTrack.addEventListener("mousedown", startScrubbing);
-
-  const handleMouseMove = (e) => {
-    if (isScrubbing) {
-      scrub(e);
-    }
-  };
-
-  const handleMouseUp = (e) => {
-    stopScrubbing(e);
-  };
-
-  document.addEventListener("mousemove", handleMouseMove);
-  document.addEventListener("mouseup", handleMouseUp);
-
-  // Touch events
-  scrubberTrack.addEventListener(
-    "touchstart",
-    (e) => {
-      e.preventDefault();
-      startScrubbing(e);
-    },
-    { passive: false }
-  );
-
-  const handleTouchMove = (e) => {
-    if (isScrubbing) {
-      e.preventDefault();
-      scrub(e);
-    }
-  };
-
-  const handleTouchEnd = (e) => {
-    if (isScrubbing) {
-      stopScrubbing(e);
-    }
-  };
-
-  document.addEventListener("touchmove", handleTouchMove, { passive: false });
-  document.addEventListener("touchend", handleTouchEnd);
-
-  // Also allow clicking on track to jump
-  scrubberTrack.addEventListener("click", (e) => {
-    if (!isScrubbing) {
-      const pos = getPositionFromEvent(e);
-      if (pos !== null && video.duration && isFinite(video.duration)) {
-        const rect = scrubberTrack.getBoundingClientRect();
-        const percent = (pos / rect.width) * 100;
-        const time = (percent / 100) * video.duration;
-        video.currentTime = time;
-      }
-    }
-  });
+    // Opacity on the host and its ancestors is already inherited by the bar.
+    if (insideHost) opacity *= Number(style.opacity);
+  }
+  return opacity;
 }
 
-function processReelVideo(video) {
-  if (!video || video.dataset.instafnReelScrubber === "true") return;
-
-  // Skip videos on call pages
-  if (isCallContext()) {
-    return;
-  }
-
-  // Skip videos in DM chat
-  if (isDMChatVideo(video)) {
-    return;
-  }
-
-  // Skip videos in explore grid - only add scrubbers when clicked and in popup
-  if (isExploreGridVideo(video)) {
-    return;
-  }
-
-  // Mark as processed
-  video.dataset.instafnReelScrubber = "true";
-
-  // Remove native controls
-  video.removeAttribute("controls");
-
-  // Ensure CSS is injected
-  ensureReelScrubberCSS();
-
-  const rootContainer = video.parentElement;
-  if (!rootContainer) return;
-
-  // Ensure container has relative positioning
-  ensureRelativePositioning(rootContainer);
-  rootContainer.classList.add("instafn-reel-container");
-
-  // Create scrubber container
-  let scrubberContainer = rootContainer.querySelector(".instafn-reel-scrubber");
-  if (!scrubberContainer) {
-    scrubberContainer = document.createElement("div");
-    scrubberContainer.className = "instafn-reel-scrubber";
-
-    // Create scrubber track
-    const scrubberTrack = document.createElement("div");
-    scrubberTrack.className = "instafn-reel-scrubber-track";
-
-    // Create scrubber progress
-    const scrubberProgress = document.createElement("div");
-    scrubberProgress.className = "instafn-reel-scrubber-progress";
-
-    // Create scrubber handle
-    const scrubberHandle = document.createElement("div");
-    scrubberHandle.className = "instafn-reel-scrubber-handle";
-
-    // Create time pill
-    const timePill = document.createElement("div");
-    timePill.className = "instafn-reel-time-pill";
-    timePill.textContent = "0:00 / 0:00";
-
-    scrubberTrack.appendChild(scrubberProgress);
-    scrubberTrack.appendChild(scrubberHandle);
-    scrubberContainer.appendChild(scrubberTrack);
-    scrubberContainer.appendChild(timePill);
-    rootContainer.appendChild(scrubberContainer);
-  }
-
-  // Get references to scrubber elements
-  const scrubberTrack = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-track"
-  );
-  const scrubberProgress = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-progress"
-  );
-  const scrubberHandle = scrubberContainer.querySelector(
-    ".instafn-reel-scrubber-handle"
-  );
-  const timePill = scrubberContainer.querySelector(".instafn-reel-time-pill");
-
-  if (!scrubberTrack || !scrubberProgress || !scrubberHandle || !timePill) {
-    return; // Elements not found
-  }
-
-  // Handle scrubbing state
-  let isScrubbing = false;
-  let wasPlaying = false;
-
-  const formatTime = (seconds) => {
-    if (!isFinite(seconds) || isNaN(seconds)) return "0:00";
-    const mins = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${mins}:${secs.toString().padStart(2, "0")}`;
-  };
-
-  const formatTimeRange = (current, total) => {
-    return `${formatTime(current)} / ${formatTime(total)}`;
-  };
-
-  // Update progress on timeupdate (only when not scrubbing)
-  const updateProgress = () => {
-    if (
-      !isScrubbing &&
-      video.duration &&
-      isFinite(video.duration) &&
-      video.duration > 0
-    ) {
-      const progress = Math.max(
-        0,
-        Math.min(100, (video.currentTime / video.duration) * 100)
-      );
-      // Update progress bar
-      scrubberProgress.style.width = `${progress}%`;
-      // Update handle position
-      scrubberHandle.style.left = `${progress}%`;
-    }
-  };
-
-  // Set up video event listeners
-  const setupVideoListeners = () => {
-    video.addEventListener("timeupdate", updateProgress);
-    video.addEventListener("loadedmetadata", () => {
-      updateProgress();
-    });
-    video.addEventListener("loadeddata", () => {
-      updateProgress();
-    });
-    video.addEventListener("canplay", () => {
-      updateProgress();
-    });
-    video.addEventListener("progress", () => {
-      updateProgress();
-    });
-
-    // Initial update if video is already ready
-    if (video.readyState >= 2) {
-      updateProgress();
-    }
-  };
-
-  setupVideoListeners();
-
-  // Also use requestAnimationFrame for smooth updates
-  let rafId = null;
-  const rafUpdate = () => {
-    if (!isScrubbing && video.readyState >= 2) {
-      updateProgress();
-    }
-    rafId = requestAnimationFrame(rafUpdate);
-  };
-  rafId = requestAnimationFrame(rafUpdate);
-
-  // Clean up on video removal
-  const observer = new MutationObserver(() => {
-    if (!document.contains(video)) {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      observer.disconnect();
-    }
-  });
-  observer.observe(document.body, { childList: true, subtree: true });
-
-  // Get mouse/touch position relative to track
-  const getPositionFromEvent = (e) => {
-    const rect = scrubberTrack.getBoundingClientRect();
-    const clientX =
-      e.clientX !== undefined ? e.clientX : e.touches?.[0]?.clientX;
-    if (clientX === undefined) return null;
-    const x = clientX - rect.left;
-    return Math.max(0, Math.min(rect.width, x));
-  };
-
-  const updateTimePill = (percent) => {
-    if (!video.duration || !isFinite(video.duration)) return;
-    const time = (percent / 100) * video.duration;
-    timePill.textContent = formatTimeRange(time, video.duration);
-    // Time pill stays centered - don't set left position
-    timePill.classList.add("visible");
-  };
-
-  const startScrubbing = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    isScrubbing = true;
-    wasPlaying = !video.paused;
-    video.pause();
-    scrubberContainer.style.opacity = "1";
-    // Remove transition delay when scrubbing
-    scrubberHandle.classList.add("scrubbing");
-
-    const pos = getPositionFromEvent(e);
-    if (pos !== null) {
-      const rect = scrubberTrack.getBoundingClientRect();
-      const percent = (pos / rect.width) * 100;
-      updateTimePill(percent);
-      scrub(e);
-    }
-  };
-
-  const scrub = (e) => {
-    if (!isScrubbing) return;
-    const pos = getPositionFromEvent(e);
-    if (pos === null) return;
-
-    const rect = scrubberTrack.getBoundingClientRect();
-    const percent = Math.max(0, Math.min(100, (pos / rect.width) * 100));
-
-    if (video.duration && isFinite(video.duration) && video.duration > 0) {
-      const time = (percent / 100) * video.duration;
-      video.currentTime = time;
-      // Update instantly without transition
-      scrubberProgress.style.transition = "none";
-      scrubberProgress.style.width = `${percent}%`;
-      scrubberHandle.style.left = `${percent}%`;
-      scrubberHandle.style.transition = "opacity 0.2s, left 0s !important";
-      updateTimePill(percent);
-    }
-  };
-
-  const stopScrubbing = (e) => {
-    if (!isScrubbing) return;
-    isScrubbing = false;
-    timePill.classList.remove("visible");
-    // Restore transition for smooth playback
-    scrubberHandle.classList.remove("scrubbing");
-    scrubberHandle.style.transition = "";
-    scrubberProgress.style.transition = "";
-
-    // Don't auto-hide if hovering
-    if (!rootContainer.matches(":hover")) {
-      scrubberContainer.style.opacity = "";
-    }
-
-    // Resume playing if it was playing before
-    if (wasPlaying) {
-      video.play().catch(() => {
-        // Ignore play errors
-      });
-    }
-  };
-
-  // Mouse events
-  scrubberTrack.addEventListener("mousedown", startScrubbing);
-
-  const handleMouseMove = (e) => {
-    if (isScrubbing) {
-      scrub(e);
-    }
-  };
-
-  const handleMouseUp = (e) => {
-    stopScrubbing(e);
-  };
-
-  document.addEventListener("mousemove", handleMouseMove);
-  document.addEventListener("mouseup", handleMouseUp);
-
-  // Touch events
-  scrubberTrack.addEventListener(
-    "touchstart",
-    (e) => {
-      e.preventDefault();
-      startScrubbing(e);
-    },
-    { passive: false }
-  );
-
-  const handleTouchMove = (e) => {
-    if (isScrubbing) {
-      e.preventDefault();
-      scrub(e);
-    }
-  };
-
-  const handleTouchEnd = (e) => {
-    if (isScrubbing) {
-      stopScrubbing(e);
-    }
-  };
-
-  document.addEventListener("touchmove", handleTouchMove, { passive: false });
-  document.addEventListener("touchend", handleTouchEnd);
-
-  // Also allow clicking on track to jump
-  scrubberTrack.addEventListener("click", (e) => {
-    if (!isScrubbing) {
-      const pos = getPositionFromEvent(e);
-      if (pos !== null && video.duration && isFinite(video.duration)) {
-        const rect = scrubberTrack.getBoundingClientRect();
-        const percent = (pos / rect.width) * 100;
-        const time = (percent / 100) * video.duration;
-        video.currentTime = time;
-      }
-    }
-  });
-}
+/* -------------------------------------------------------------------------- */
+/* Scrubber DOM                                                              */
+/* -------------------------------------------------------------------------- */
 
 function ensureReelScrubberCSS() {
   injectStylesheet(
@@ -731,282 +117,423 @@ function ensureReelScrubberCSS() {
   );
 }
 
-function processFeedVideo(video) {
-  if (!isEnabled) return; // Don't process if disabled
-  if (!video) return;
+function findVideoHost(video, rect) {
+  let host = video.parentElement;
+  if (!host || !rect.width || !rect.height) return host;
 
-  // Skip videos on call pages
-  if (isCallContext()) {
-    return;
-  }
-
-  // Skip videos in DM chat
-  if (isDMChatVideo(video)) {
-    return;
-  }
-
-  // Skip videos in explore grid - only add scrubbers when clicked and in popup
-  if (isExploreGridVideo(video)) {
-    return;
-  }
-
-  // Check if this is a reel - if so, add custom scrubber
-  if (isReelContext(video)) {
-    processReelVideo(video);
-    return;
-  }
-
-  if (video.dataset.instafnFeedControls === "true") return;
-
-  // Mark processed
-  video.dataset.instafnFeedControls = "true";
-
-  // Remove native controls - we'll use custom scrubber
-  video.removeAttribute("controls");
-
-  // Ensure CSS is present once
-  ensureReelScrubberCSS(); // Reuse the same scrubber CSS
-
-  // Ensure video can receive clicks for play/pause
-  video.style.pointerEvents = "auto";
-  video.style.cursor = "pointer";
-  video.style.zIndex = "1";
-
-  const rootContainer = video.parentElement;
-  if (rootContainer) {
-    // Ensure the root container has relative positioning for absolute children
-    ensureRelativePositioning(rootContainer);
-
-    rootContainer.classList.add("instafn-feed-controls");
-    rootContainer.classList.add("instafn-reel-container"); // Reuse reel container class for scrubber
-
-    // Create scrubber for feed videos (same as reels)
-    let scrubberContainer = rootContainer.querySelector(
-      ".instafn-reel-scrubber"
-    );
-    if (!scrubberContainer) {
-      scrubberContainer = document.createElement("div");
-      scrubberContainer.className = "instafn-reel-scrubber";
-
-      // Create scrubber track
-      const scrubberTrack = document.createElement("div");
-      scrubberTrack.className = "instafn-reel-scrubber-track";
-
-      // Create scrubber progress
-      const scrubberProgress = document.createElement("div");
-      scrubberProgress.className = "instafn-reel-scrubber-progress";
-
-      // Create scrubber handle
-      const scrubberHandle = document.createElement("div");
-      scrubberHandle.className = "instafn-reel-scrubber-handle";
-
-      // Create time pill
-      const timePill = document.createElement("div");
-      timePill.className = "instafn-reel-time-pill";
-      timePill.textContent = "0:00 / 0:00";
-
-      scrubberTrack.appendChild(scrubberProgress);
-      scrubberTrack.appendChild(scrubberHandle);
-      scrubberContainer.appendChild(scrubberTrack);
-      scrubberContainer.appendChild(timePill);
-      rootContainer.appendChild(scrubberContainer);
+  // Use the outermost video-sized ancestor. This includes Instagram's
+  // playback overlays while keeping the scrubber inside the reel/story that
+  // scrolls, clips, and fades as one unit.
+  for (
+    let candidate = host;
+    candidate && candidate !== document.body;
+    candidate = candidate.parentElement
+  ) {
+    const bounds = candidate.getBoundingClientRect();
+    if (
+      bounds.width >= rect.width * 0.9 &&
+      bounds.height >= rect.height * 0.9 &&
+      bounds.width <= rect.width * 1.2 + 32 &&
+      bounds.height <= rect.height * 1.2 + 32 &&
+      bounds.left <= rect.left + 2 &&
+      bounds.right >= rect.right - 2 &&
+      bounds.top <= rect.top + 2 &&
+      bounds.bottom >= rect.bottom - 2
+    ) {
+      host = candidate;
     }
+  }
+  return host;
+}
 
-    // Set up scrubber functionality (same as reels)
-    setupFeedVideoScrubber(video, rootContainer, scrubberContainer);
-
-    // Add click-to-pause functionality directly on video
-    const handleVideoClick = (e) => {
-      // Don't pause if clicking through to scrubber or buttons
-      const path = e.composedPath ? e.composedPath() : [];
-      const hasScrubber = path.some(
-        (el) =>
-          el && el.classList && el.classList.contains("instafn-reel-scrubber")
-      );
-      const hasButton = path.some(
-        (el) =>
-          el &&
-          (el.tagName === "BUTTON" ||
-            (el.closest &&
-              el.closest(
-                'button[aria-label="Toggle audio"], button[aria-label="Tags"]'
-              )))
-      );
-
-      if (hasScrubber || hasButton) {
-        return;
-      }
-
-      e.preventDefault();
-      e.stopPropagation();
-      if (video.paused) {
-        video.play().catch(() => {});
-      } else {
-        video.pause();
-      }
+function setVideoHost(video, host) {
+  const els = video._ifnScrubber;
+  if (!els || !host || els.host === host) return;
+  releaseVideoHost(els.host);
+  let state = hostUsers.get(host);
+  if (!state) {
+    state = {
+      count: 0,
+      addedClass: window.getComputedStyle(host).position === "static",
     };
-
-    // Add both click and mousedown handlers for reliability
-    video.addEventListener("click", handleVideoClick, true);
-    video.addEventListener(
-      "mousedown",
-      (e) => {
-        // Only handle if it's a simple click (not drag)
-        const startY = e.clientY;
-        const startX = e.clientX;
-        const handleMouseUp = (upE) => {
-          const deltaY = Math.abs(upE.clientY - startY);
-          const deltaX = Math.abs(upE.clientX - startX);
-          // If it's a small movement (click, not drag), toggle play/pause
-          if (deltaY < 5 && deltaX < 5) {
-            handleVideoClick(e);
-          }
-          document.removeEventListener("mouseup", handleMouseUp);
-        };
-        document.addEventListener("mouseup", handleMouseUp);
-      },
-      true
-    );
-
-    // Also handle clicks on the container area (above scrubber)
-    rootContainer.addEventListener(
-      "click",
-      (e) => {
-        // Skip if clicking on interactive elements
-        if (
-          e.target.closest(".instafn-reel-scrubber") ||
-          e.target.closest('button[aria-label="Toggle audio"]') ||
-          e.target.closest('button[aria-label="Tags"]') ||
-          e.target.closest("a") ||
-          e.target.closest("button") ||
-          e.target.tagName === "BUTTON" ||
-          e.target.tagName === "A" ||
-          e.target === video // Video click is handled above
-        ) {
-          return;
-        }
-
-        // If clicking on container area, check if it's above the scrubber
-        const scrubberRect = scrubberContainer.getBoundingClientRect();
-        const clickY = e.clientY;
-
-        // Only handle if click is above the scrubber area
-        if (clickY < scrubberRect.top - 10) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (video.paused) {
-            video.play().catch(() => {});
-          } else {
-            video.pause();
-          }
-        }
-      },
-      true
-    );
-
-    // Ensure mute and tags buttons are clickable
-    const muteButton = rootContainer.querySelector(
-      'button[aria-label="Toggle audio"]'
-    );
-    const tagsButton =
-      rootContainer.querySelector('button[aria-label="Tags"]') ||
-      rootContainer.querySelector('svg[aria-label="Tags"]')?.closest("button");
-
-    makeButtonClickable(muteButton, rootContainer);
-    makeButtonClickable(tagsButton, rootContainer);
-
-    // Disable blocking overlays after setting up both buttons
-    disableBlockingOverlays(rootContainer);
+    if (state.addedClass) host.classList.add(HOST_CLASS);
+    hostUsers.set(host, state);
   }
-
-  // Re-arrange structure to match desired order
-  rearrangeVideoAfterInstanceKey(video);
-
-  // Ensure overlays don't block buttons after rearrangement
-  if (rootContainer) {
-    disableBlockingOverlays(rootContainer);
-
-    // Re-enable pointer events on buttons after disabling overlays
-    const muteButton = rootContainer.querySelector(
-      'button[aria-label="Toggle audio"]'
-    );
-    const tagsButton =
-      rootContainer.querySelector('button[aria-label="Tags"]') ||
-      rootContainer.querySelector('svg[aria-label="Tags"]')?.closest("button");
-
-    makeButtonClickable(muteButton, rootContainer);
-    makeButtonClickable(tagsButton, rootContainer);
-  }
+  state.count++;
+  els.host = host;
+  host.appendChild(els.container);
 }
 
-function scanExistingVideos() {
-  const videos = document.querySelectorAll("video");
-  videos.forEach((video) => processFeedVideo(video));
+function releaseVideoHost(host) {
+  const state = host && hostUsers.get(host);
+  if (!state || --state.count > 0) return;
+  if (state.addedClass) host.classList.remove(HOST_CLASS);
+  hostUsers.delete(host);
 }
 
-function disableVideoScrubber() {
-  // Stop observer
-  if (observer) {
-    observer.disconnect();
-    observer = null;
-  }
+function buildScrubberDOM() {
+  const container = document.createElement("div");
+  container.className = "instafn-reel-scrubber";
 
-  // Remove controls from all videos that were processed
-  const processedVideos = document.querySelectorAll(
-    'video[data-instafn-feed-controls="true"], video[data-instafn-reel-scrubber="true"]'
+  const track = document.createElement("div");
+  track.className = "instafn-reel-scrubber-track";
+
+  const progress = document.createElement("div");
+  progress.className = "instafn-reel-scrubber-progress";
+
+  const pill = document.createElement("div");
+  pill.className = "instafn-reel-time-pill";
+  pill.textContent = "0:00 / 0:00";
+
+  track.appendChild(progress);
+  container.appendChild(track);
+  container.appendChild(pill);
+  return container;
+}
+
+function formatTime(seconds) {
+  if (!isFinite(seconds) || isNaN(seconds)) return "0:00";
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function formatRange(current, total) {
+  return `${formatTime(current)} / ${formatTime(total)}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Per-frame positioning + progress                                           */
+/* -------------------------------------------------------------------------- */
+
+function refreshVisibility(video) {
+  const els = video._ifnScrubber;
+  const st = video._ifnState;
+  if (!els || !st) return;
+  const visible = st.hover || st.scrubbing;
+  els.container.classList.toggle("instafn-scrubber-visible", visible);
+}
+
+function positionScrubber(video, rect) {
+  const els = video._ifnScrubber;
+  if (!els || !els.host) return;
+  const host = els.host;
+  const bounds = host.getBoundingClientRect();
+  const scaleX = bounds.width / host.offsetWidth || 1;
+  const scaleY = bounds.height / host.offsetHeight || 1;
+  const c = els.container;
+  c.style.display = "block";
+  c.style.left = `${(rect.left - bounds.left) / scaleX + host.scrollLeft - host.clientLeft}px`;
+  c.style.width = `${rect.width / scaleX}px`;
+  c.style.top = `${(rect.bottom - bounds.top) / scaleY + host.scrollTop - host.clientTop - BAR_HEIGHT}px`;
+}
+
+function updateProgress(video) {
+  const els = video._ifnScrubber;
+  const st = video._ifnState;
+  if (!els || !st || st.scrubbing) return;
+  if (!video.duration || !isFinite(video.duration) || video.duration <= 0) {
+    return;
+  }
+  const percent = Math.max(
+    0,
+    Math.min(100, (video.currentTime / video.duration) * 100)
   );
-  processedVideos.forEach((video) => {
-    video.removeAttribute("controls");
-    video.removeAttribute("data-instafn-feed-controls");
-    video.removeAttribute("data-instafn-reel-scrubber");
-    const rootContainer = video.parentElement;
-    if (rootContainer) {
-      rootContainer.classList.remove("instafn-feed-controls");
-      rootContainer.classList.remove("instafn-reel-container");
-      // Remove scrubber if present
-      const scrubber = rootContainer.querySelector(".instafn-reel-scrubber");
-      if (scrubber) scrubber.remove();
+  els.progress.style.setProperty("width", `${percent}%`, "important");
+}
+
+function cleanupVideo(video) {
+  activeVideos.delete(video);
+  video.removeAttribute("data-instafn-scrubber");
+  video._ifnState?.cancelScrub?.();
+  const els = video._ifnScrubber;
+  if (els && els.container) els.container.remove();
+  if (els) releaseVideoHost(els.host);
+  delete video._ifnScrubber;
+  delete video._ifnState;
+}
+
+function ensureRaf() {
+  if (rafRunning) return;
+  rafRunning = true;
+  const loop = () => {
+    if (lastLocation !== window.location.href) {
+      lastLocation = window.location.href;
+      mouseX = -1;
+      mouseY = -1;
+      for (const video of activeVideos) video._ifnState?.cancelScrub?.();
+    }
+    for (const video of activeVideos) {
+      if (!video.isConnected || hasNativeScrubber(video)) {
+        cleanupVideo(video);
+        continue;
+      }
+      const els = video._ifnScrubber;
+      const st = video._ifnState;
+      if (!els || !st) continue;
+
+      const rect = video.getBoundingClientRect();
+      if (
+        (!els.host || !els.host.contains(video) || !st.hostResolved) &&
+        rect.width &&
+        rect.height
+      ) {
+        setVideoHost(video, findVideoHost(video, rect));
+        st.hostResolved = true;
+      }
+      const onscreen =
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.bottom > 0 &&
+        rect.top < window.innerHeight &&
+        rect.right > 0 &&
+        rect.left < window.innerWidth;
+
+      // Hover = cursor within the video's box (grown a little at the bottom so
+      // the thin bar itself stays reachable).
+      const inVideo =
+        onscreen &&
+        pointInRect(mouseX, mouseY, {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom + 6,
+        });
+      // Test inside the video's rectangle even when the pointer is on the
+      // small area just below it.
+      st.hover = inVideo && isVideoSurfaceAt(
+        video, rect, mouseX, Math.min(mouseY, rect.bottom - 1)
+      );
+
+      // Live streams and videos whose metadata has not loaded yet cannot be
+      // scrubbed. Recheck every frame so the bar appears once duration is known.
+      const seekable = Number.isFinite(video.duration) && video.duration > 0;
+      const opacity = (inVideo || st.scrubbing)
+        ? getVideoOpacity(video, els.host)
+        : 0;
+      if (inVideo || st.scrubbing) {
+        els.container.style.setProperty("--instafn-video-opacity", opacity);
+      }
+      const uncovered =
+        (inVideo || st.scrubbing) &&
+        opacity > 0 &&
+        isBarUncovered(video, rect);
+      if (!uncovered && st.scrubbing) st.cancelScrub();
+      const visible = seekable && uncovered && (st.hover || st.scrubbing);
+      if (!onscreen) {
+        els.container.style.display = "none";
+      } else if (visible) {
+        positionScrubber(video, rect);
+        updateProgress(video);
+      }
+      els.container.classList.toggle("instafn-scrubber-visible", visible);
+    }
+    if (activeVideos.size === 0) {
+      rafRunning = false;
+      return;
+    }
+    requestAnimationFrame(loop);
+  };
+  requestAnimationFrame(loop);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Interactions                                                               */
+/* -------------------------------------------------------------------------- */
+
+function attachTrackListeners(video, track) {
+  const st = video._ifnState;
+
+  const percentFromEvent = (e) => {
+    const rect = track.getBoundingClientRect();
+    if (rect.width === 0) return null;
+    const clientX =
+      e.clientX !== undefined ? e.clientX : e.touches?.[0]?.clientX;
+    if (clientX === undefined) return null;
+    const x = Math.max(0, Math.min(rect.width, clientX - rect.left));
+    return (x / rect.width) * 100;
+  };
+
+  const showPill = (percent) => {
+    const els = video._ifnScrubber;
+    if (!els || !video.duration || !isFinite(video.duration)) return;
+    els.pill.textContent = formatRange(
+      (percent / 100) * video.duration,
+      video.duration
+    );
+    els.pill.classList.add("visible");
+  };
+
+  const scrub = (e) => {
+    if (!st.scrubbing) return;
+    const els = video._ifnScrubber;
+    const percent = percentFromEvent(e);
+    if (percent === null || !els) return;
+    if (video.duration && isFinite(video.duration) && video.duration > 0) {
+      video.currentTime = (percent / 100) * video.duration;
+      els.progress.style.setProperty("width", `${percent}%`, "important");
+      showPill(percent);
+    }
+  };
+
+  const onMove = (e) => {
+    if (!st.scrubbing) return;
+    if (e.cancelable && e.type === "touchmove") e.preventDefault();
+    scrub(e);
+  };
+
+  const finishScrubbing = (resume) => {
+    if (!st.scrubbing) return;
+    st.scrubbing = false;
+    const els = video._ifnScrubber;
+    if (els) {
+      els.pill.classList.remove("visible");
+    }
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    document.removeEventListener("touchmove", onMove);
+    document.removeEventListener("touchend", onUp);
+    refreshVisibility(video);
+    if (resume && st.wasPlaying) video.play().catch(() => {});
+  };
+  const onUp = () => finishScrubbing(true);
+  st.cancelScrub = () => finishScrubbing(false);
+
+  const onDown = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    st.scrubbing = true;
+    st.wasPlaying = !video.paused;
+    video.pause();
+    refreshVisibility(video);
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.addEventListener("touchmove", onMove, { passive: false });
+    document.addEventListener("touchend", onUp);
+    scrub(e);
+  };
+
+  track.addEventListener("mousedown", onDown);
+  track.addEventListener("touchstart", onDown, { passive: false });
+
+  // A plain click (no drag) still seeks without triggering reel navigation.
+  track.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (st.scrubbing) return;
+    const percent = percentFromEvent(e);
+    if (percent !== null && video.duration && isFinite(video.duration)) {
+      video.currentTime = (percent / 100) * video.duration;
     }
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/* Processing                                                                 */
+/* -------------------------------------------------------------------------- */
+
+function hasNativeScrubber(video) {
+  // DM videos use "Open Video" even before their player controls mount.
+  // Detect the sibling player too, without depending on translated labels or
+  // the page URL (DM viewers can also open over other Instagram pages).
+  if (
+    video.hasAttribute("controls") ||
+    video.getAttribute("aria-label")?.toLowerCase() === "open video"
+  ) {
+    return true;
+  }
+  return !!video.parentElement?.querySelector(
+    ':scope > [data-instancekey] [role="slider"][aria-orientation="horizontal"]'
+  );
+}
+
+function processVideo(video) {
+  if (!isEnabled || !video || video.tagName !== "VIDEO") return;
+  if (hasNativeScrubber(video)) {
+    cleanupVideo(video);
+    return;
+  }
+  if (video._ifnScrubber && video._ifnScrubber.container.isConnected) return;
+  dbg("attach scrubber", { path: window.location.pathname });
+
+  ensureReelScrubberCSS();
+  video.dataset.instafnScrubber = "true";
+
+  const container = buildScrubberDOM();
+
+  video._ifnScrubber = {
+    container,
+    host: null,
+    track: container.querySelector(".instafn-reel-scrubber-track"),
+    progress: container.querySelector(".instafn-reel-scrubber-progress"),
+    pill: container.querySelector(".instafn-reel-time-pill"),
+  };
+  video._ifnState = {
+    scrubbing: false,
+    wasPlaying: false,
+    hover: false,
+    hostResolved: false,
+  };
+
+  setVideoHost(video, video.parentElement);
+  attachTrackListeners(video, video._ifnScrubber.track);
+
+  ensureMouseTracking();
+  activeVideos.add(video);
+  ensureRaf();
+}
+
+function scanExistingVideos() {
+  const videos = document.querySelectorAll("video");
+  dbg(`scan: ${videos.length} <video>`);
+  videos.forEach(processVideo);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Lifecycle                                                                  */
+/* -------------------------------------------------------------------------- */
+
+function disableVideoScrubber() {
+  if (observer) {
+    observer.disconnect();
+    observer = null;
+  }
+  for (const video of Array.from(activeVideos)) {
+    cleanupVideo(video);
+  }
+}
+
 export function initVideoScrubber(enabled = false) {
+  if (enabled && !isEnabled) lastLocation = window.location.href;
   isEnabled = enabled;
+  dbg("init, enabled =", enabled);
 
   if (!isEnabled) {
-    // Disable the feature
     disableVideoScrubber();
     return;
   }
 
-  // Initial scan
   scanExistingVideos();
 
-  // Observe dynamic content
   if (!observer) {
     observer = new MutationObserver((mutations) => {
-      if (!isEnabled) return; // Don't process if disabled
-
+      if (!isEnabled) return;
       for (const mutation of mutations) {
         mutation.addedNodes.forEach((node) => {
           if (node.nodeType !== Node.ELEMENT_NODE) return;
-
           if (node.tagName === "VIDEO") {
-            processFeedVideo(node);
+            processVideo(node);
           } else if (node.querySelectorAll) {
-            const videos = node.querySelectorAll("video");
-            videos.forEach((v) => processFeedVideo(v));
+            node.querySelectorAll("video").forEach(processVideo);
           }
         });
       }
     });
-
     observer.observe(document.body, { childList: true, subtree: true });
   }
 }
 
 export function updateVideoScrubber() {
-  // For compatibility; re-run scan when called
   scanExistingVideos();
 }
 

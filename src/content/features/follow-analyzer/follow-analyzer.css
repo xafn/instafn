@@ -1,45 +1,178 @@
-.instafn-scan-btn {
-    background-color: rgb(var(--ig-colors-button-secondary-background)) !important;
-    color: rgb(var(--ig-colors-button-secondary-text)) !important;
-    border: none !important;
-    padding: 0 20px !important;
-    margin: 0 !important;
-    font-size: 0.875rem !important;
-    font-weight: var(--font-weight-system-semibold) !important;
-    cursor: pointer !important;
-    font-family: var(--font-family-system) !important;
-    text-decoration: none !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    gap: 6px !important;
-    line-height: var(--system-14-line-height) !important;
-    height: 44px !important;
-    border-radius: 12px !important;
-    white-space: nowrap !important;
-    flex-shrink: 0 !important;
-    position: relative !important;
-    z-index: 0 !important;
-    user-select: none !important;
-    box-sizing: border-box !important;
-    touch-action: manipulation !important;
-    appearance: none !important;
-    text-overflow: ellipsis !important;
-    min-height: 0 !important;
-    min-width: 0 !important;
-    outline: none !important;
-    -webkit-tap-highlight-color: transparent !important;
-    transition: background-color 0.2s ease !important;
-    text-align: center !important;
-    list-style-type: none !important;
-    border-start-start-radius: 12px !important;
-    border-end-start-radius: 12px !important;
-    border-start-end-radius: 12px !important;
-    border-end-end-radius: 12px !important;
+.instafn-modal.instafn-follow-analyzer-modal {
+    box-sizing: border-box;
 }
 
-.instafn-scan-btn:hover {
-    background-color: rgb(var(--ig-colors-button-secondary-background--hover)) !important;
+.instafn-modal.instafn-follow-analyzer-results {
+    height: min(640px, 85vh);
+}
+
+.instafn-modal.instafn-follow-analyzer-history {
+    height: min(var(--instafn-analyzer-home-height, 400px), 85vh);
+}
+
+.instafn-follow-analyzer-modal > .instafn-modal-header,
+.instafn-follow-analyzer-modal > .instafn-tabs {
+    flex-shrink: 0;
+}
+
+.instafn-follow-analyzer-modal > .instafn-tabs:empty {
+    display: none;
+}
+
+.instafn-follow-analyzer-modal > .instafn-content {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+
+.instafn-follow-analyzer-results > .instafn-content {
+    flex-basis: 0;
+    overflow: hidden;
+}
+
+.instafn-follow-analyzer-modal .instafn-analysis-view {
+    height: 100%;
+    flex-direction: column;
+}
+
+.instafn-analysis-results {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+
+.instafn-people-search {
+    flex-shrink: 0;
+    padding: 12px 16px;
+}
+
+.instafn-people-search-field {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: rgb(var(--ig-secondary-background, 38, 38, 38));
+    color: rgb(var(--ig-secondary-text));
+}
+
+.instafn-people-search-field svg {
+    flex-shrink: 0;
+}
+
+.instafn-people-search-field input.instafn-people-search-input,
+.instafn-people-search-field input.instafn-people-search-input:focus {
+    display: block !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    height: 36px !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 8px !important;
+    background: transparent !important;
+    background-color: transparent !important;
+    background-image: none !important;
+    box-shadow: none !important;
+    outline: none !important;
+    color: rgb(var(--ig-primary-text)) !important;
+    font-family: var(--font-family-system) !important;
+    font-size: var(--system-16-font-size) !important;
+    line-height: var(--system-16-line-height) !important;
+}
+
+.instafn-people-search-input::placeholder {
+    color: rgb(var(--ig-secondary-text));
+}
+
+.instafn-people-search-input:focus-visible {
+    outline: none;
+}
+
+.instafn-analysis-view [hidden] {
+    display: none !important;
+}
+
+.instafn-analyzer-home-icon {
+    flex-shrink: 0;
+    margin-bottom: 20px;
+    color: rgb(var(--ig-primary-icon));
+}
+
+.instafn-follow-analyzer-modal .instafn-analyzer-note {
+    max-width: 420px;
+    font-size: var(--system-14-font-size, 14px);
+}
+
+.instafn-follow-analyzer-modal .instafn-analyzer-screen,
+.instafn-follow-analyzer-modal .instafn-people-empty {
+    min-height: 100%;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 40px 20px;
+}
+
+.instafn-follow-analyzer-modal .instafn-people-empty {
+    gap: 16px;
+    color: rgb(var(--ig-secondary-text));
+    font-family: var(--font-family-system);
+    font-size: var(--system-14-font-size);
+}
+
+.instafn-people-empty svg {
+    flex-shrink: 0;
+}
+
+.instafn-history-skeleton {
+    display: block;
+    width: 36px;
+    max-width: 100%;
+    height: 12px;
+    border-radius: 6px;
+    background: rgb(var(--ig-highlight-background));
+    animation: instafn-history-pulse 1.4s ease-in-out infinite alternate;
+}
+
+.instafn-history-skeleton-date {
+    width: 110px;
+}
+
+@keyframes instafn-history-pulse {
+    from { opacity: 0.45; }
+    to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .instafn-history-skeleton { animation: none; }
+}
+
+.instafn-back {
+    position: absolute;
+    left: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: none;
+    background: transparent;
+    color: rgb(var(--ig-primary-icon));
+    cursor: pointer;
+}
+
+.instafn-modal-header:has(.instafn-back) .instafn-modal-title {
+    padding-inline: 36px;
+    text-align: center;
 }
 
 .instafn-button-container {
@@ -53,20 +186,6 @@
     contain: layout !important;
     position: relative !important;
     will-change: auto !important;
-}
-
-/* Only apply equal flex to html-div wrappers (profile page buttons), not modal buttons */
-.instafn-button-container > .html-div {
-    flex: 1 !important;
-    display: flex !important;
-    min-width: 0 !important;
-}
-
-.instafn-button-container .html-div > .instafn-scan-btn {
-    width: 100% !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
 }
 
 .instafn-deactivated-tag {
@@ -174,6 +293,7 @@
 }
 
 .instafn-tab {
+    flex-shrink: 0;
     padding: 16px 20px;
     border: none;
     background: transparent;
@@ -193,7 +313,7 @@
 }
 
 .instafn-tab:hover {
-    background: rgb(var(--ig-highlight-background));
+    background: rgba(var(--ig-hover-overlay, var(--ig-primary-text), 0.1));
 }
 
 .instafn-content {
@@ -219,7 +339,7 @@
 }
 
 .instafn-item:hover {
-    background: rgb(var(--ig-highlight-background));
+    background: rgba(var(--ig-hover-overlay, var(--ig-primary-text), 0.1));
 }
 
 .instafn-item-left {

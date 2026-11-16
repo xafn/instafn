@@ -8,10 +8,19 @@ import {
   getMeCached,
   isOwnProfile,
   getProfileUsernameFromPath,
+  getSessionUserId,
 } from "./logic.js";
+import {
+  createFriendshipStore,
+  friendshipFromResponse,
+  getFollowConfirmationSetting,
+} from "./friendship-state.js";
 import { injectStylesheet } from "../../utils/styleLoader.js";
 import { createModal, confirmModal } from "../../ui/modal.js";
+import { showToast } from "../../ui/toast.js";
 import { findReferenceButton } from "./find-reference-button.js";
+import { requestScanHistory } from "./history.js";
+import { createLogTable, createLogRow, createLogCell, createLogAction, createLogEmptyRow, formatLogTimestamp } from "../../ui/log-table.js";
 
 const ensureStyles = () =>
   injectStylesheet(
@@ -55,73 +64,99 @@ function isOwnProfileSync() {
  * Create the Follow Analyzer button wrapper
  * Clones the structure of a reference button to match Instagram's styling
  */
-function createScanButtonWrapper(referenceWrapper) {
-  // Clone the reference wrapper's structure
-  const buttonWrapper = document.createElement("div");
-  buttonWrapper.className = referenceWrapper?.className || "html-div";
+function createScanButtonWrapper(reference) {
+  const buttonWrapper = reference.wrapper.cloneNode(true);
+  const button = reference.wrapper === reference.button
+    ? buttonWrapper
+    : buttonWrapper.querySelector("button, [role='button'], a[role='link']");
+  // DOM cloning preserves the native layout without copying React listeners.
+  for (const node of [buttonWrapper, ...buttonWrapper.querySelectorAll("*")]) {
+    for (const attr of [...node.attributes]) {
+      if (/^on/i.test(attr.name) || ["id", "href", "target", "aria-labelledby", "aria-describedby"].includes(attr.name)) {
+        node.removeAttribute(attr.name);
+      }
+    }
+  }
   buttonWrapper.id = SCAN_BUTTON_ID;
-
-  // Create the button element - match Instagram's button structure
-  const button = document.createElement("div");
+  button.classList.add("instafn-scan-btn");
   button.setAttribute("role", "button");
   button.setAttribute("tabindex", "0");
   button.setAttribute("aria-label", "Analyze");
-  button.style.cursor = "pointer";
-  button.className = "instafn-scan-btn";
-  button.innerHTML = `
-    <div class="_ap3a _aaco _aacw _aad6 _aade" dir="auto">Analyze</div>
-  `;
-
-  buttonWrapper.appendChild(button);
-  return buttonWrapper;
+  if (button.tagName === "BUTTON") button.type = "button";
+  // The native action can be an anchor; its active/link rules otherwise turn
+  // the cloned label blue or underline it when pressed.
+  for (const node of [button, ...button.querySelectorAll("*")]) {
+    node.style.setProperty("color", "rgb(var(--ig-colors-button-secondary-text, var(--ig-primary-text)))", "important");
+    node.style.setProperty("text-decoration", "none", "important");
+  }
+  function replaceLabel(node) {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3 && child.textContent.trim()) child.textContent = "Analyze";
+      else if (child.nodeType === 1) replaceLabel(child);
+    }
+  }
+  replaceLabel(button);
+  return { buttonWrapper, button };
 }
 
 export function createFollowButton(
   username,
   isFollowing,
-  cachedUserData = null
+  cachedUserData = null,
+  store = createFriendshipStore(getSessionUserId())
 ) {
   ensureStyles();
   const btn = document.createElement("button");
-  btn.className = `instafn-follow-btn ${isFollowing ? "following" : ""}`;
-  btn.textContent = isFollowing ? "Following" : "Follow";
+  btn.className = "instafn-follow-btn";
+  const record = store.get({ ...cachedUserData, username }, isFollowing);
+  const render = () => {
+    btn.classList.toggle("following", record.following || record.outgoingRequest);
+    btn.textContent = record.outgoingRequest ? "Requested" : record.following ? "Following" : "Follow";
+    btn.disabled = record.busy || !store.viewerId;
+  };
+  record.subscribe(render);
+  render();
+  // Hydrate locally when a history view opens; no Instagram request is needed.
+  record.refresh().catch(() => {});
   btn.addEventListener("click", async (e) => {
     e.preventDefault();
     e.stopPropagation();
-    btn.disabled = true;
-    const originalText = btn.textContent;
+    if (record.busy || !store.viewerId) return;
+    record.busy = true;
+    record.notify();
     try {
-      const userInfo = cachedUserData || (await fetchUserInfo(username));
-      if (!userInfo) {
-        btn.disabled = false;
-        return;
+      await record.refresh();
+      const shouldFollow = !record.following && !record.outgoingRequest;
+      const action = record.outgoingRequest ? "cancel the follow request for" : shouldFollow ? "follow" : "unfollow";
+      if (await getFollowConfirmationSetting()) {
+        const confirmed = await confirmModal({
+          title: record.outgoingRequest ? "Cancel follow request" : `Confirm ${shouldFollow ? "follow" : "unfollow"}`,
+          message: `Do you want to ${action} @${username}?`,
+          confirmText: record.outgoingRequest ? "Cancel request" : shouldFollow ? "Follow" : "Unfollow",
+        });
+        if (!confirmed) return;
       }
-      const action = isFollowing ? "unfollow" : "follow";
-      if (!confirm(`Do you want to ${action} @${username}?`)) {
-        btn.disabled = false;
-        return;
+      const userInfo = cachedUserData?.id || cachedUserData?.pk
+        ? cachedUserData
+        : await fetchUserInfo(username);
+      const userId = userInfo?.id || userInfo?.pk;
+      if (!userId) throw new Error("Could not get the user ID for this action.");
+      if (getSessionUserId() !== store.viewerId) {
+        throw new Error("Your Instagram account changed. Reopen the analyzer and try again.");
       }
-      const userId = userInfo.id || userInfo.pk;
-      if (!userId) {
-        alert("Could not get user ID for this action");
-        btn.disabled = false;
-        return;
+      const result = await updateFriendship(userId, shouldFollow);
+      const state = friendshipFromResponse(result, shouldFollow);
+      try {
+        await record.save(state);
+      } catch (_) {
+        // The action succeeded: keep the confirmed state even if disk storage fails.
+        showToast("Follow status updated, but could not be saved locally.");
       }
-      await updateFriendship(userId, !isFollowing);
-      btn.classList.toggle("following");
-      btn.textContent = btn.classList.contains("following")
-        ? "Following"
-        : "Follow";
     } catch (err) {
-      alert(
-        `Failed to ${isFollowing ? "unfollow" : "follow"} @${username}: ${
-          err.message
-        }`
-      );
-      btn.classList.toggle("following", isFollowing);
-      btn.textContent = originalText;
+      showToast(`Could not update @${username}: ${err.message}`);
     } finally {
-      btn.disabled = false;
+      record.busy = false;
+      record.notify();
     }
   });
   return btn;
@@ -129,73 +164,27 @@ export function createFollowButton(
 
 let scanBtnObserver = null;
 
-// Inject the button's *layout-critical* CSS synchronously (inline <style>), well
-// before follow-analyzer.css — which injectStylesheet() loads as an async
-// <link> — has a chance to arrive. Without this, the scan button's wrapper is
-// inserted into the button row while its sizing rules (height, padding, the
-// `flex: 1` on the .html-div slot) are still missing, so the slot has ~zero
-// width until the stylesheet loads and then the whole row reflows: the late
-// "pop-in" layout shift on load. Inlining geometry here reserves the correct
-// slot the instant the wrapper is injected; the async stylesheet then only
-// layers on colors/hover, which don't move anything. Keep this in sync with the
-// matching selectors in follow-analyzer.css.
-function injectCriticalLayoutCSS() {
-  if (document.getElementById("instafn-follow-analyzer-early")) return;
+let isEnabled = false;
+
+// Install the row sizing before inserting Analyze, so all three slots are
+// measured together on the first paint. Keep Instagram's row spacing intact.
+function ensureProfileRowSizing() {
+  if (document.getElementById("instafn-profile-row-sizing")) return;
   const style = document.createElement("style");
-  style.id = "instafn-follow-analyzer-early";
+  style.id = "instafn-profile-row-sizing";
   style.textContent = `
-    .instafn-button-container {
-      display: flex !important;
-      gap: 12px !important;
-      justify-content: center !important;
-      align-items: center !important;
-      flex-wrap: wrap !important;
-      min-height: 44px !important;
-      contain: layout !important;
-    }
-    .instafn-button-container > .html-div {
+    .instafn-profile-action-row > .instafn-profile-action-slot {
       flex: 1 1 0% !important;
-      display: flex !important;
       min-width: 0 !important;
-    }
-    .instafn-scan-btn {
-      display: flex !important;
-      align-items: center !important;
-      justify-content: center !important;
-      gap: 6px !important;
-      height: 44px !important;
-      min-height: 0 !important;
-      width: 100% !important;
-      padding: 0 20px !important;
-      margin: 0 !important;
-      border: none !important;
-      border-radius: 12px !important;
       box-sizing: border-box !important;
-      flex-shrink: 0 !important;
-      white-space: nowrap !important;
-      font-size: 0.875rem !important;
-      font-weight: var(--font-weight-system-semibold) !important;
-      font-family: var(--font-family-system) !important;
-      line-height: var(--system-14-line-height) !important;
-      background-color: rgb(var(--ig-colors-button-secondary-background)) !important;
-      color: rgb(var(--ig-colors-button-secondary-text)) !important;
-      cursor: pointer !important;
-      user-select: none !important;
+    }
+    .instafn-profile-action-row .instafn-profile-action-button {
+      width: 100% !important;
+      box-sizing: border-box !important;
     }
   `;
-  const target = document.head || document.documentElement || document.body;
-  if (target) {
-    target.appendChild(style);
-  } else {
-    document.addEventListener(
-      "DOMContentLoaded",
-      () => target?.appendChild(style),
-      { once: true }
-    );
-  }
+  (document.head || document.documentElement).appendChild(style);
 }
-
-let isEnabled = false;
 
 /**
  * Inject the Follow Analyzer button
@@ -203,11 +192,6 @@ let isEnabled = false;
  */
 export function injectScanButton() {
   if (!isEnabled) return;
-  // Reserve the button's geometry synchronously before the async stylesheet
-  // arrives, in case this runs before initFollowAnalyzerEarly() (both are gated
-  // behind async storage reads, so their order isn't guaranteed). Idempotent.
-  injectCriticalLayoutCSS();
-  ensureStyles();
   if (isInjecting) return;
 
   // Only inject on own profile by looking for "Edit profile" or "View archive" buttons
@@ -262,14 +246,7 @@ export function injectScanButton() {
 
   isInjecting = true;
   try {
-    // Add instafn-button-container class to ensure equal flex distribution
-    reference.container.classList.add("instafn-button-container");
-
-    // Create button wrapper matching the reference wrapper's style
-    const buttonWrapper = createScanButtonWrapper(reference.wrapper);
-
-    // Attach click handler
-    const button = buttonWrapper.querySelector('[role="button"]');
+    const { buttonWrapper, button } = createScanButtonWrapper(reference);
     if (button) {
       button.addEventListener("click", async (e) => {
         e.preventDefault();
@@ -281,18 +258,30 @@ export function injectScanButton() {
             overlay
           );
         } catch (err) {
-          alert("Failed to open modal: " + (err?.message || String(err)));
+          showToast("Failed to open analyzer: " + (err?.message || String(err)));
         }
       });
     }
 
-    // Insert after the reference wrapper (e.g. the Edit profile button)
-    const insertAfter = reference.wrapper;
-    if (insertAfter.nextSibling) {
-      reference.container.insertBefore(buttonWrapper, insertAfter.nextSibling);
-    } else {
-      reference.container.appendChild(buttonWrapper);
-    }
+    if (button.tagName !== "BUTTON") button.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        button.click();
+      }
+    });
+
+    ensureProfileRowSizing();
+    reference.container.classList.add("instafn-profile-action-row");
+    reference.branches.forEach(branch => branch.classList.add("instafn-profile-action-slot"));
+    reference.actions.forEach(action => {
+      if (reference.branches.some(branch => branch === action || branch.contains(action))) {
+        action.classList.add("instafn-profile-action-button");
+      }
+    });
+    buttonWrapper.classList.add("instafn-profile-action-slot");
+    button.classList.add("instafn-profile-action-button");
+    // Put Analyze after the existing profile actions.
+    reference.container.appendChild(buttonWrapper);
 
     console.log("[Instafn Follow Analyzer] Button injected successfully");
     retryCount = 0;
@@ -303,7 +292,11 @@ export function injectScanButton() {
 
 export function setScanButtonEnabled(enabled) {
   isEnabled = enabled;
-  if (!enabled) {
+  if (enabled) {
+    setupScanButtonObserver();
+  } else {
+    scanBtnObserver?.disconnect();
+    scanBtnObserver = null;
     removeScanButton();
     currentUsername = null;
     retryCount = 0;
@@ -329,7 +322,7 @@ export function setupScanButtonObserver() {
       injectScanButton();
     }
   });
-  scanBtnObserver.observe(document.body || document.documentElement, {
+  scanBtnObserver.observe(document.documentElement || document, {
     childList: true,
     subtree: true,
   });
@@ -337,15 +330,19 @@ export function setupScanButtonObserver() {
 
 export function removeScanButton() {
   const existing = document.getElementById(SCAN_BUTTON_ID);
-  if (existing) existing.remove();
+  if (existing) {
+    const row = existing.parentElement;
+    existing.remove();
+    if (row?.classList.contains("instafn-profile-action-row")) {
+      row.classList.remove("instafn-profile-action-row");
+      row.querySelectorAll(".instafn-profile-action-slot").forEach(slot => slot.classList.remove("instafn-profile-action-slot"));
+      row.querySelectorAll(".instafn-profile-action-button").forEach(button => button.classList.remove("instafn-profile-action-button"));
+    }
+  }
   // Also remove any FAB buttons
   document.querySelectorAll(".instafn-scan-fab").forEach((el) => el.remove());
   currentUsername = null;
   retryCount = 0;
-  if (scanBtnObserver) {
-    scanBtnObserver.disconnect();
-    scanBtnObserver = null;
-  }
 }
 
 export function resetRetryCount() {
@@ -357,7 +354,15 @@ export function getCurrentUsername() {
 }
 
 export function initFollowAnalyzerEarly() {
-  injectCriticalLayoutCSS();
+  setScanButtonEnabled(true);
+  injectScanButton();
+}
+
+function configureAnalyzerModal(modal, viewingScan = false) {
+  modal.classList.add("instafn-follow-analyzer-modal");
+  modal.classList.toggle("instafn-follow-analyzer-results", viewingScan);
+  modal.classList.remove("instafn-follow-analyzer-history");
+  modal.classList.remove("instafn-modal--wide");
 }
 
 export async function openModal(titleText) {
@@ -365,8 +370,8 @@ export async function openModal(titleText) {
   const overlay = await createModal(titleText || "Follow analyzer", {
     showTabs: true,
   });
-  overlay.querySelector(".instafn-content").innerHTML =
-    '<div class="instafn-empty">Preparing analysis...</div>';
+  configureAnalyzerModal(overlay.querySelector(".instafn-modal"));
+  renderHomeShell(overlay.querySelector(".instafn-content"));
   return overlay;
 }
 
@@ -375,213 +380,223 @@ export function confirmWithModal({
   message = "Are you sure?",
   confirmText = "Confirm",
   cancelText = "Cancel",
+  container,
 } = {}) {
   ensureStyles();
-  return confirmModal({ title, message, confirmText, cancelText });
+  return confirmModal({ title, message, confirmText, cancelText, container });
 }
 
-export async function renderScanButton(content, overlay) {
-  ensureStyles();
-  const prevData = await loadPreviousSnapshot();
-  const hasPreviousScan =
-    prevData.current?.username &&
-    prevData.current?.followers &&
-    prevData.current?.following;
-
+function renderHomeShell(content) {
   content.innerHTML = `
-    <div style="text-align: center; padding: 40px 20px; padding-top: 30px">
+    <div class="instafn-analyzer-screen">
+      <svg class="instafn-analyzer-home-icon" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="9" cy="8" r="3.5"/><path d="M2.5 20v-1.5A5.5 5.5 0 0 1 8 13h2a5.5 5.5 0 0 1 5.5 5.5V20M16 4.5a3.5 3.5 0 0 1 0 7M18 14a5 5 0 0 1 3.5 4.8V20"/>
+      </svg>
       <p class="instafn-modal-description">
-        ${
-          hasPreviousScan
-            ? 'This will update your follow analysis, populating any "Since last:" tabs if applicable.<br/><br/><strong>Try not to use this more than once a day. Instafn is not liable for any rate limiting or account bans. Do not use this if you have a combined following and follower count of ≥13,000. USE AT YOUR OWN RISK!</strong>'
-            : "This analyzes your followers and following to show who doesn't follow you back, who you don't follow back, mutual followers, and changes since your last scan.<br/><br/><strong>Try not to use this more than once a day. Do not use this if you have a combined following and follower count of ≥13,000. Instafn is not liable for account bans. USE AT YOUR OWN RISK!</strong>"
-        }
+        See who follows you back and what’s changed.
+      </p>
+      <p class="instafn-modal-description instafn-analyzer-note">
+        Scan once a day at most. Ensure your combined follower and following count is below 13,000 before using.
       </p>
       <div class="instafn-button-container">
-        ${
-          hasPreviousScan
-            ? `<button id="instafn-view-previous" class="instafn-secondary-button">View Last Scan</button>`
-            : ""
-        }
-        <button id="instafn-start-scan" class="instafn-primary-button">${
-          hasPreviousScan ? "New Scan" : "Start Scan"
-        }</button>
+        <button id="instafn-view-history" class="instafn-secondary-button">View History</button>
+        <button id="instafn-start-scan" class="instafn-primary-button">New Scan</button>
       </div>
     </div>
   `;
+}
 
+export async function renderScanButton(content, overlay, me = null) {
+  ensureStyles();
+  overlay.querySelector(".instafn-modal-title").textContent = "Follow analysis";
+  overlay.querySelector(".instafn-tabs").replaceChildren();
+  configureAnalyzerModal(overlay.querySelector(".instafn-modal"));
+  overlay.querySelector(".instafn-back")?.remove();
+  renderHomeShell(content);
   const scanBtn = content.querySelector("#instafn-start-scan");
-  const viewPreviousBtn = content.querySelector("#instafn-view-previous");
-
-  if (viewPreviousBtn) {
-    viewPreviousBtn.addEventListener("click", async () => {
-      const titleEl = overlay.querySelector(".instafn-modal-title");
-      const scanDate = new Date(prevData.current.ts).toLocaleDateString();
-      titleEl.textContent = `Previous Results for @${prevData.current.username} (${scanDate})`;
-      const followerSet = new Set(
-        extractUsernames(prevData.current.followers || [])
-      );
-      const followingSet = new Set(
-        extractUsernames(prevData.current.following || [])
-      );
-      const mockData = {
-        me: {
-          username: prevData.current.username,
-          userId: prevData.current.userId,
-        },
-        dontFollowYouBack: Array.from(followingSet).filter(
-          (u) => !followerSet.has(u)
-        ),
-        youDontFollowBack: Array.from(followerSet).filter(
-          (u) => !followingSet.has(u)
-        ),
-        mutuals: Array.from(followerSet).filter((u) => followingSet.has(u)),
-        peopleYouFollowed: prevData.current.peopleYouFollowed || [],
-        peopleYouUnfollowed: prevData.current.peopleYouUnfollowed || [],
-        newFollowers: prevData.current.newFollowers || [],
-        lostFollowers: prevData.current.lostFollowers || [],
-        hasPrev: true,
-        cachedSnapshot: prevData.current,
-        previousSnapshot: prevData.previous || prevData.current || null,
-        followers: prevData.current.followers || [],
-        following: prevData.current.following || [],
-      };
-      await renderAnalysisInto(content, mockData);
-    });
-  }
+  const viewHistoryBtn = content.querySelector("#instafn-view-history");
+  const rememberHomeHeight = () => {
+    const modal = overlay.querySelector(".instafn-modal");
+    const height = modal.getBoundingClientRect().height;
+    if (height > 0) modal.style.setProperty("--instafn-analyzer-home-height", `${height}px`);
+  };
+  viewHistoryBtn.addEventListener("click", () => {
+    rememberHomeHeight();
+    renderScanHistory(content, overlay, me);
+  });
 
   scanBtn.addEventListener("click", async () => {
+    rememberHomeHeight();
     try {
       overlay.querySelector(".instafn-modal-title").textContent = "Scanning...";
       content.innerHTML = `
-        <div class="instafn-loading-container">
+        <div class="instafn-loading-container instafn-analyzer-screen">
           <div class="instafn-loading-spinner"></div>
           <p class="instafn-loading-text">Scanning followers and following...</p>
         </div>
       `;
       const data = await computeFollowAnalysis();
       await renderAnalysisInto(content, data);
+      setAnalyzerBack(overlay, () => renderScanHistory(content, overlay, data.me));
     } catch (err) {
       const isRateLimited = /429|Rate limited/i.test(err?.message || "");
+      overlay.querySelector(".instafn-modal-title").textContent = "Scan Failed";
       content.innerHTML = `
-        <div style="text-align: center; padding: 40px 20px;">
+        <div class="instafn-analyzer-screen">
           <div class="instafn-error-icon">⚠️</div>
           <h3 class="instafn-error-title">${
             isRateLimited ? "Rate Limited" : "Scan Failed"
           }</h3>
-          <p class="instafn-error-message">${
-            isRateLimited
-              ? "Instagram is rate limiting requests right now. Please try again in 15–60 minutes and avoid running scans repeatedly."
-              : err.message
-          }</p>
+          <p class="instafn-error-message"></p>
           ${
             isRateLimited
               ? '<div class="instafn-error-hint">Tips: keep one Instagram tab open, disable ad blockers for instagram.com, and wait before retrying.</div>'
               : ""
           }
-          <button onclick="this.closest('.instafn-modal-overlay').remove()" class="instafn-primary-button">Close</button>
+          <button data-instafn-close-error class="instafn-primary-button">Close</button>
         </div>
       `;
+      content.querySelector(".instafn-error-message").textContent = isRateLimited
+        ? "Instagram is rate limiting requests right now. Please wait before retrying and avoid running scans repeatedly."
+        : err?.message || "The scan could not be completed. Please try again.";
+      content.querySelector("[data-instafn-close-error]").addEventListener("click", () => {
+        overlay._close();
+      });
     }
   });
 }
 
-async function getUserInfo(
-  username,
-  data,
-  currentFollowerSet,
-  currentFollowingSet,
-  prevFollowerSet,
-  prevFollowingSet
-) {
-  let cachedData =
+function getUserInfo(username, data, currentFollowerSet, currentFollowingSet) {
+  const cached = getProfilePicData(username, data.latestSnapshot) ||
     getProfilePicData(username, data.cachedSnapshot) ||
     getProfilePicData(username, data.previousSnapshot);
-  if (!cachedData) {
-    cachedData =
-      data.followers?.find((u) => u.username === username) ||
-      data.following?.find((u) => u.username === username);
-  }
-
-  let info =
-    cachedData &&
-    (cachedData.profilePicBase64 ||
-      cachedData.profilePicUrl ||
-      cachedData.profilePic ||
-      cachedData.isDeactivated !== undefined)
-      ? {
-          username: cachedData.username,
-          fullName: cachedData.fullName || username,
-          profilePic:
-            cachedData.profilePicBase64 ||
-            cachedData.profilePic ||
-            cachedData.profilePicUrl ||
-            null,
-          isPrivate: cachedData.isPrivate || false,
-          isVerified: cachedData.isVerified || false,
-          isFollowed: !!cachedData.isFollowed,
-          isFollowing: !!cachedData.isFollowing,
-          id: cachedData.id,
-          isDeactivated: !!cachedData.isDeactivated,
-        }
-      : null;
-
-  const shouldProbe = !info || (!info.profilePic && !info.isDeactivated);
-  if (shouldProbe) {
-    try {
-      const fetched = await fetchUserInfo(username);
-      if (fetched) {
-        info = {
-          username: fetched.username,
-          fullName: fetched.fullName || username,
-          profilePic: fetched.profilePic || info?.profilePic || null,
-          isPrivate: fetched.isPrivate ?? info?.isPrivate ?? false,
-          isVerified: fetched.isVerified ?? info?.isVerified ?? false,
-          isFollowed:
-            fetched.isFollowed ??
-            info?.isFollowed ??
-            currentFollowerSet.has(username),
-          isFollowing:
-            fetched.isFollowing ??
-            info?.isFollowing ??
-            currentFollowingSet.has(username),
-          id: fetched.id || info?.id || null,
-          isDeactivated: !!fetched.isDeactivated,
-        };
-      }
-    } catch (_) {}
-  }
-
-  if (!info) {
-    info = {
-      username,
-      fullName: username,
-      profilePic: null,
-      isPrivate: false,
-      isVerified: false,
-      isFollowed:
-        currentFollowerSet.has(username) || prevFollowerSet.has(username),
-      isFollowing:
-        currentFollowingSet.has(username) || prevFollowingSet.has(username),
-      id: null,
-      isDeactivated: false,
-    };
-  }
-
-  info.isFollowed =
-    info.isFollowed ||
-    currentFollowerSet.has(username) ||
-    prevFollowerSet.has(username) ||
-    false;
-  info.isFollowing =
-    info.isFollowing ||
-    currentFollowingSet.has(username) ||
-    prevFollowingSet.has(username) ||
-    false;
-  return info;
+  return {
+    username,
+    fullName: cached?.fullName || username,
+    profilePic: cached?.profilePicBase64 || cached?.profilePicUrl || cached?.profilePic || null,
+    isPrivate: !!cached?.isPrivate,
+    isVerified: !!cached?.isVerified,
+    id: cached?.id || null,
+    isDeactivated: !!cached?.isDeactivated,
+    isFollowing: currentFollowingSet.has(username),
+    isFollowed: currentFollowerSet.has(username),
+  };
 }
 
-function createUserItem(username, info, itemIsFollowing) {
+function setAnalyzerBack(overlay, navigate) {
+  overlay.querySelector(".instafn-back")?.remove();
+  const back = document.createElement("button");
+  back.className = "instafn-back";
+  back.type = "button";
+  back.setAttribute("aria-label", "Back");
+  back.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m14 5-7 7 7 7"/></svg>';
+  back.addEventListener("click", () => Promise.resolve(navigate()).catch(error => showToast(error.message)));
+  overlay.querySelector(".instafn-modal-header").appendChild(back);
+}
+
+function analysisFromSnapshot(current, previous, latest) {
+  const followers = new Set(extractUsernames(current.followers));
+  const following = new Set(extractUsernames(current.following));
+  return {
+    me: { username: current.username, userId: current.userId },
+    dontFollowYouBack: [...following].filter(u => !followers.has(u)),
+    youDontFollowBack: [...followers].filter(u => !following.has(u)),
+    mutuals: [...followers].filter(u => following.has(u)),
+    peopleYouFollowed: current.peopleYouFollowed || [],
+    peopleYouUnfollowed: current.peopleYouUnfollowed || [],
+    newFollowers: current.newFollowers || [],
+    lostFollowers: current.lostFollowers || [],
+    cachedSnapshot: current,
+    previousSnapshot: previous,
+    latestSnapshot: latest,
+    followers: current.followers,
+    following: current.following,
+  };
+}
+
+export async function renderScanHistory(content, overlay, me) {
+  overlay.querySelector(".instafn-modal-title").textContent = "Scan history";
+  configureAnalyzerModal(overlay.querySelector(".instafn-modal"));
+  overlay.querySelector(".instafn-modal").classList.add("instafn-follow-analyzer-history");
+  overlay.querySelector(".instafn-tabs").replaceChildren();
+  setAnalyzerBack(overlay, () => renderScanButton(content, overlay, me));
+  const headers = ["Scanned", "Followers", "Following", "New", "Lost", ""];
+  const { container: tableContainer, table, tbody: body } = createLogTable(headers);
+  table.classList.add("instafn-history-table");
+  content.replaceChildren(tableContainer);
+  tableContainer.setAttribute("aria-busy", "true");
+  tableContainer.setAttribute("aria-label", "Loading scan history");
+  for (let i = 0; i < 4; i++) {
+    const row = document.createElement("tr");
+    row.setAttribute("aria-hidden", "true");
+    headers.forEach((_, index) => {
+      const cell = createLogCell();
+      const placeholder = document.createElement("span");
+      placeholder.className = "instafn-history-skeleton";
+      if (index === 0) placeholder.classList.add("instafn-history-skeleton-date");
+      cell.appendChild(placeholder);
+      row.appendChild(cell);
+    });
+    body.appendChild(row);
+  }
+  let rows;
+  try {
+    me = me || await getMeCached();
+    if (!me) throw new Error("Could not determine your Instagram account.");
+    if (!content.contains(tableContainer)) return;
+    rows = await requestScanHistory("list", me);
+  } catch (error) {
+    if (!content.contains(tableContainer)) return;
+    tableContainer.removeAttribute("aria-busy");
+    tableContainer.removeAttribute("aria-label");
+    body.replaceChildren(createLogEmptyRow(headers.length, error.message || "Could not load scan history."));
+    return;
+  }
+  if (!content.contains(tableContainer)) return;
+  tableContainer.removeAttribute("aria-busy");
+  tableContainer.removeAttribute("aria-label");
+  body.replaceChildren();
+  if (!rows.length) {
+    body.appendChild(createLogEmptyRow(headers.length, "No scans yet."));
+    return;
+  }
+  for (const scan of rows) {
+    const row = createLogRow();
+    row.style.cursor = "pointer";
+    const date = formatLogTimestamp(scan.ts);
+    const timestampCell = createLogCell({ secondary: true });
+    timestampCell.textContent = date;
+    row.appendChild(timestampCell);
+    for (const value of [scan.followers, scan.following, scan.newFollowers, scan.lostFollowers]) {
+      const cell = createLogCell();
+      cell.textContent = String(value);
+      row.appendChild(cell);
+    }
+    const { cell, button: view } = createLogAction(`View scan from ${date}`);
+    view.className = "instafn-history-view";
+    view.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg>';
+    row.appendChild(cell);
+    row.addEventListener("click", async () => {
+      if (view.disabled) return;
+      view.disabled = true;
+      try {
+        const { current, previous, latest } = await requestScanHistory("get", me, { ts: scan.ts });
+        if (!current) throw new Error("This scan is no longer in history.");
+        overlay.querySelector(".instafn-modal-title").textContent = `Scan · ${date}`;
+        await renderAnalysisInto(content, analysisFromSnapshot(current, previous, latest));
+        setAnalyzerBack(overlay, () => renderScanHistory(content, overlay, me));
+      } catch (error) {
+        showToast(error.message);
+      } finally {
+        view.disabled = false;
+      }
+    });
+    body.appendChild(row);
+  }
+  body.lastElementChild.style.borderBottom = "none";
+}
+
+function createUserItem(username, info, store) {
   const item = document.createElement("div");
   item.className = "instafn-item";
   const itemLeft = document.createElement("div");
@@ -617,58 +632,74 @@ function createUserItem(username, info, itemIsFollowing) {
   itemLeft.appendChild(img);
   itemLeft.appendChild(itemInfo);
   item.appendChild(itemLeft);
-  item.appendChild(createFollowButton(username, itemIsFollowing, info));
+  item.appendChild(createFollowButton(username, info.isFollowing, info, store));
   return item;
+}
+
+// Reuse Instagram's input classes, with scoped sizing for the analyzer panel.
+// Copy only the classes: Instagram owns the original input and its handlers.
+function createPeopleSearch(section) {
+  const native = [...document.querySelectorAll('input[aria-label="Search input"]')]
+    .find(input => !input.closest(".instafn-modal-overlay"));
+  const input = document.createElement("input");
+  input.className = native?.className || "x1lugfcp xnz67gz x1rsuxf0 xcgujcq x1igtfuo x13up0n2 x972fbf x10w94by x1qhh985 x14e42zd x9f619 x5n08af x5yr21d x1a2a7pz x1y1aw1k xv54qhq xwib8y2 xf7dkkf x1yc453h xh8yej3 x1vjfegm x1sj87d8 xs3hnx8 x143jofa x7xwk5j xvs91rp xp001vz";
+  input.classList.add("instafn-people-search-input");
+  input.type = "text";
+  input.placeholder = "Search";
+  input.setAttribute("aria-label", `Search ${section.toLowerCase()}`);
+  input.setAttribute("autocapitalize", "none");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("spellcheck", "false");
+  const container = document.createElement("div");
+  container.className = "instafn-people-search";
+  const field = document.createElement("div");
+  field.className = "instafn-people-search-field";
+  field.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>';
+  field.appendChild(input);
+  container.appendChild(field);
+  return { container, input };
 }
 
 export async function renderAnalysisInto(container, data) {
   ensureStyles();
-  const currentFollowerSet = new Set(extractUsernames(data.followers || []));
-  const currentFollowingSet = new Set(extractUsernames(data.following || []));
-  const prevFollowerSet = new Set(
-    extractUsernames(data.previousSnapshot?.followers || [])
-  );
-  const prevFollowingSet = new Set(
-    extractUsernames(data.previousSnapshot?.following || [])
-  );
+  const latest = data.latestSnapshot || data.cachedSnapshot;
+  const store = createFriendshipStore(data.me.userId, latest?.startedAt || latest?.ts || 0);
+  const currentFollowerSet = new Set(extractUsernames(latest?.followers || data.followers || []));
+  const currentFollowingSet = new Set(extractUsernames(latest?.following || data.following || []));
 
   const tabDefs = [
     {
       key: "dontFollowYouBack",
       label: "Don't follow you back",
-      isFollowing: true,
     },
     {
       key: "youDontFollowBack",
       label: "You don't follow back",
-      isFollowing: false,
     },
     {
       key: "lostFollowers",
       label: "Since last: Unfollowed you",
-      isFollowing: false,
     },
     {
       key: "newFollowers",
       label: "Since last: Followed you",
-      isFollowing: false,
     },
     {
       key: "peopleYouFollowed",
       label: "Since last: You followed",
-      isFollowing: true,
     },
     {
       key: "peopleYouUnfollowed",
       label: "Since last: You unfollowed",
-      isFollowing: false,
     },
-    { key: "mutuals", label: "Mutual followers", isFollowing: true },
+    { key: "mutuals", label: "Mutual followers" },
   ];
 
   const modal = container.closest(".instafn-modal");
+  configureAnalyzerModal(modal, true);
   const tabsBar = modal.querySelector(".instafn-tabs");
   tabsBar.innerHTML = "";
+  tabsBar.scrollLeft = 0;
   const views = new Map();
 
   for (const def of tabDefs) {
@@ -679,10 +710,23 @@ export async function renderAnalysisInto(container, data) {
     tabsBar.appendChild(btn);
 
     const view = document.createElement("div");
+    view.className = "instafn-analysis-view";
     view.style.display = "none";
-    if (!items.length) {
-      view.innerHTML = '<div class="instafn-empty">None</div>';
-    } else {
+    const search = createPeopleSearch(def.label);
+    const results = document.createElement("div");
+    results.className = "instafn-analysis-results";
+    const empty = document.createElement("div");
+    empty.className = "instafn-people-empty";
+    empty.setAttribute("role", "status");
+    empty.innerHTML = `
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
+            <circle cx="9" cy="7" r="4"/>
+          </svg>
+          <span>No people found</span>`;
+    empty.hidden = items.length > 0;
+    results.appendChild(empty);
+    if (items.length) {
       const list = document.createElement("div");
       list.className = "instafn-list";
       const userInfos = await Promise.all(
@@ -691,50 +735,58 @@ export async function renderAnalysisInto(container, data) {
             username,
             data,
             currentFollowerSet,
-            currentFollowingSet,
-            prevFollowerSet,
-            prevFollowingSet
+            currentFollowingSet
           )
         )
       );
       userInfos.forEach((info, i) => {
-        list.appendChild(createUserItem(items[i], info, def.isFollowing));
+        list.appendChild(createUserItem(items[i], info, store));
       });
-      view.appendChild(list);
+      results.appendChild(list);
+      const rows = [...list.children];
+      const terms = userInfos.map(info => `${info.username}\n${info.fullName}`.normalize("NFKC").toLocaleLowerCase());
+      search.input.addEventListener("input", () => {
+        const query = search.input.value.trim().replace(/^@/, "").normalize("NFKC").toLocaleLowerCase();
+        let visible = 0;
+        rows.forEach((row, i) => {
+          row.hidden = !terms[i].includes(query);
+          if (!row.hidden) visible++;
+        });
+        empty.hidden = visible > 0;
+        list.hidden = visible === 0;
+        results.scrollTop = 0;
+      });
     }
+    view.append(search.container, results);
     views.set(btn, view);
   }
 
-  function activate(btn) {
+  function activate(btn, behavior = "smooth") {
     for (const [b, v] of views.entries()) {
       b.classList.toggle("active", b === btn);
-      v.style.display = b === btn ? "block" : "none";
+      v.style.display = b === btn ? "flex" : "none";
     }
-    const tabsBar = btn.closest(".instafn-tabs");
-    if (tabsBar) {
+    container.replaceChildren(views.get(btn));
+    if (tabsBar.scrollWidth > tabsBar.clientWidth) {
       const btnRect = btn.getBoundingClientRect();
       const tabsBarRect = tabsBar.getBoundingClientRect();
-      if (
-        btnRect.left < tabsBarRect.left ||
-        btnRect.right > tabsBarRect.right
-      ) {
-        btn.scrollIntoView({
-          behavior: "smooth",
-          block: "nearest",
-          inline: "center",
-        });
-      }
+      // Center every selection in the strip, including fully visible tabs.
+      // Scrolling this element directly leaves the page and modal in place.
+      const left = tabsBar.scrollLeft + btnRect.left - tabsBarRect.left -
+        (tabsBarRect.width - btnRect.width) / 2;
+      tabsBar.scrollTo({
+        left: Math.max(0, Math.min(left, tabsBar.scrollWidth - tabsBar.clientWidth)),
+        behavior,
+      });
     }
-    container.innerHTML = "";
-    container.appendChild(views.get(btn));
   }
 
   for (const [btn] of views.entries())
     btn.addEventListener("click", () => activate(btn));
   const firstBtn = tabsBar.querySelector(".instafn-tab");
-  if (firstBtn) activate(firstBtn);
+  if (firstBtn) activate(firstBtn, "instant");
   const titleEl = modal.querySelector(".instafn-modal-title");
-  if (!titleEl.textContent.includes("Previous Results")) {
+  if (!titleEl.textContent.startsWith("Scan · ")) {
     titleEl.textContent = `Follow analysis for @${data.me.username}`;
   }
 }
